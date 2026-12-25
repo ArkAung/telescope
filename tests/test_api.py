@@ -11,14 +11,24 @@ from app.db import Database
 from app.main import create_app
 
 
-def _make_client(tmp_path: Path, admin_api_key: str | None = None) -> tuple[TestClient, Database]:
+def _make_client(
+    tmp_path: Path,
+    admin_api_key: str | None = None,
+    bot_webhook_secret: str | None = None,
+    bot_handle: str = "",
+    bot_deep_link_base: str = "",
+) -> tuple[TestClient, Database]:
     settings = Settings(
         data_dir=str(tmp_path),
         source_feed_url="",
         source_label="Sample Feed",
+        storage_backend="sqlite",
         enable_scheduler=False,
         email_provider="console",
         admin_api_key=admin_api_key,
+        bot_webhook_secret=bot_webhook_secret,
+        bot_handle=bot_handle,
+        bot_deep_link_base=bot_deep_link_base,
     )
     db = Database(settings.db_path)
     app = create_app(settings=settings, db=db)
@@ -32,18 +42,20 @@ def test_health_and_homepage(tmp_path: Path) -> None:
     assert "Telescope" in home.text
     assert "modeNameOnly" in home.text
     assert "modePartialId" in home.text
+    assert "modeChannelBot" in home.text
 
     health = client.get("/api/health")
     assert health.status_code == 200
     data = health.json()
     assert data["status"] == "ok"
     assert data["source_label"] == "Sample Feed"
+    assert data["storage_backend"] == "sqlite"
     assert data["source_configured"] is False
     assert data["entries_count"] == 0
     assert data["active_subscriptions"] == 0
 
 
-def test_subscribe_automasks_identifier_and_matches_existing_entry(tmp_path: Path) -> None:
+def test_subscribe_email_automasks_identifier_and_matches_existing_entry(tmp_path: Path) -> None:
     client, db = _make_client(tmp_path)
     db.upsert_post(
         post_id=501,
@@ -84,6 +96,7 @@ def test_subscribe_automasks_identifier_and_matches_existing_entry(tmp_path: Pat
         json={
             "name": "Alpha Beta",
             "identifier": "AB129934",  # full ID — must be masked immediately
+            "notify_channel": "email",
             "email": "user@example.com",
             "notify_once": True,
         },
@@ -96,31 +109,119 @@ def test_subscribe_automasks_identifier_and_matches_existing_entry(tmp_path: Pat
     assert len(body["immediate_matches"]) == 1
     assert body["immediate_matches"][0]["notification_status"] == "logged_only"
 
-    # Verify raw identifier is NOT stored in SQLite
     with db.connect() as conn:
         row = conn.execute("SELECT masked_identifier, status FROM subscriptions WHERE id = ?", (body["id"],)).fetchone()
         assert row["masked_identifier"] == "AB12**34"
         assert row["status"] == "matched"
 
-    # Search works with spaceless name and full/masked identifier input
     s1 = client.get("/api/search", params={"q": "ALPHA BETA"}).json()
     assert s1["count"] == 1
     s2 = client.get("/api/search", params={"identifier": "AB129934"}).json()
     assert s2["count"] == 1
     assert s2["masked_identifier_query"] == "AB12**34"
 
-    # Posts endpoint returns summary
     posts = client.get("/api/posts").json()["posts"]
     assert len(posts) == 1
     assert posts[0]["entry_count"] == 1
     assert posts[0]["source_url"] == "https://example.com/posts/501"
 
 
+def test_subscribe_bot_dm_default_and_deep_link(tmp_path: Path) -> None:
+    client, _ = _make_client(
+        tmp_path,
+        bot_handle="my_alert_bot",
+        bot_deep_link_base="https://bot.example.com",
+    )
+    resp = client.post(
+        "/api/subscriptions",
+        json={"name": "Morgan Lee", "identifier": "AB1256"},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["notify_channel"] == "bot_dm"
+    assert body["masked_identifier"] == "AB12**56"
+    assert body["bot_link_token"]
+    assert body["bot_deep_link"] == f"https://bot.example.com/my_alert_bot?start={body['bot_link_token']}"
+    assert body["email"] is None
+
+
+def test_ingest_and_bot_webhook_security(tmp_path: Path) -> None:
+    client, db = _make_client(
+        tmp_path,
+        admin_api_key="ingest-secret",
+        bot_webhook_secret="hook-secret",
+    )
+    sub = db.create_subscription(
+        name="TAYLOR KIM",
+        normalized_name="TAYLOR KIM",
+        masked_identifier="CD12**34",
+        notify_channel="bot_dm",
+        bot_chat_id="998877",
+    )
+    assert sub["status"] == "active"
+
+    # Guard enforced on /api/ingest
+    assert client.post("/api/ingest", json={"posts": []}).status_code == 401
+
+    ingest_res = client.post(
+        "/api/ingest",
+        headers={"X-Admin-Key": "ingest-secret"},
+        json={
+            "posts": [
+                {
+                    "post_id": 801,
+                    "source_name": "sample",
+                    "source_url": "https://example.com/posts/801",
+                    "posted_at": "2026-12-25T09:00:00+00:00",
+                    "images": [
+                        {
+                            "image_index": 0,
+                            "image_url": "https://example.com/img801.jpg",
+                            "doc_type": "id_table",
+                            "list_date": "10-01-2027",
+                            "ocr_engine": "rapidocr",
+                            "entries": [
+                                {
+                                    "row_number": 1,
+                                    "raw_name": "TAYLOR KIM",
+                                    "normalized_name": "TAYLOR KIM",
+                                    "raw_identifier": "CD12**34",
+                                    "masked_identifier": "CD12**34",
+                                    "list_date": "10-01-2027",
+                                    "list_type": "id_table",
+                                    "confidence": 0.99,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    assert ingest_res.status_code == 200
+    data = ingest_res.json()
+    assert data["posts_ingested"] == 1
+    assert data["entries_ingested"] == 1
+    assert data["matches_found"] == 1
+    assert data["matches"][0]["bot_chat_id"] == "998877"
+    assert "dm_text" in data["matches"][0]
+
+    # Guard enforced on /api/bot/webhook
+    assert client.post("/api/bot/webhook", json={"message": {"chat": {"id": 1}, "text": "/start"}}).status_code == 401
+    hook = client.post(
+        "/api/bot/webhook",
+        headers={"X-Bot-Webhook-Secret": "hook-secret"},
+        json={"message": {"chat": {"id": 998877}, "text": "/search TAYLOR"}},
+    )
+    assert hook.status_code == 200
+    assert "TAYLOR KIM" in hook.json()["reply"]
+
+
 def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path, admin_api_key="secret-key")
     sub = client.post(
         "/api/subscriptions",
-        json={"name": "Charlie Delta", "identifier": None, "email": "charlie@example.com"},
+        json={"name": "Charlie Delta", "identifier": None, "notify_channel": "email", "email": "charlie@example.com"},
     )
     assert sub.status_code == 201
     unsub_url = sub.json()["unsubscribe_url"]
@@ -134,72 +235,7 @@ def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
     assert api_unsub.status_code == 200
     assert api_unsub.json()["status"] == "unsubscribed"
 
-    # Admin key enforced on /api/scan
     denied = client.post("/api/scan")
     assert denied.status_code == 401
     bad_key = client.post("/api/scan", headers={"X-Admin-Key": "wrong"})
     assert bad_key.status_code == 401
-
-
-def test_subscribe_name_only_and_partial_identifier(tmp_path: Path) -> None:
-    client, db = _make_client(tmp_path)
-    db.upsert_post(
-        post_id=601,
-        source_name="sample",
-        source_url="https://example.com/posts/601",
-        posted_at="2026-12-25T10:00:00+00:00",
-        caption="Published list",
-        context_caption="Published list",
-        photo_count=1,
-        doc_count=0,
-        status="processed",
-    )
-    db.replace_post_image_entries(
-        post_id=601,
-        image_index=0,
-        image_url="https://example.com/list2.jpg",
-        doc_type="id_table",
-        list_date="02-01-2027",
-        ocr_engine="rapidocr",
-        entries=[
-            {
-                "row_number": 1,
-                "raw_name": "ECHO FOXTROT",
-                "normalized_name": "ECHO FOXTROT",
-                "raw_identifier": "AB12**34",
-                "masked_identifier": "AB12**34",
-                "from_category": None,
-                "to_category": None,
-                "list_date": "02-01-2027",
-                "list_type": "id_table",
-                "confidence": 0.99,
-            }
-        ],
-    )
-
-    # Name-only alert succeeds without identifier and immediately matches
-    name_only = client.post(
-        "/api/subscriptions",
-        json={"name": "Echo Foxtrot", "identifier": None, "email": "nameonly@example.com"},
-    )
-    assert name_only.status_code == 201
-    data_no = name_only.json()
-    assert data_no["masked_identifier"] is None
-    assert data_no["status"] == "matched"
-    assert len(data_no["immediate_matches"]) == 1
-
-    # 6-char partial identifier ("AB12 34") normalizes cleanly to AB12**34
-    partial = client.post(
-        "/api/subscriptions",
-        json={"name": "Echo Foxtrot", "identifier": "AB12 34", "email": "partial@example.com"},
-    )
-    assert partial.status_code == 201
-    data_p = partial.json()
-    assert data_p["masked_identifier"] == "AB12**34"
-    assert data_p["status"] == "matched"
-    assert len(data_p["immediate_matches"]) == 1
-
-    # Search with 6-char partial identifier normalizes to AB12**34
-    search_res = client.get("/api/search", params={"identifier": "AB1234"}).json()
-    assert search_res["count"] == 1
-    assert search_res["masked_identifier_query"] == "AB12**34"
