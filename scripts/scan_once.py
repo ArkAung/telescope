@@ -99,6 +99,13 @@ async def _scan_and_ingest(
             flush=True,
         )
         if not pending_posts:
+            if not backfill:
+                hb_resp = await client.post(
+                    f"{ingest_url.rstrip('/')}/api/ingest",
+                    headers=headers,
+                    json={"posts": [], "notify": False},
+                )
+                hb_resp.raise_for_status()
             return {
                 "status": "up_to_date",
                 "posts_ingested": 0,
@@ -106,6 +113,8 @@ async def _scan_and_ingest(
                 "images_skipped_hash": 0,
                 "entries_ingested": 0,
                 "matches_found": 0,
+                "dms_sent": 0,
+                "dms_failed": 0,
                 "errors": 0,
             }
 
@@ -117,6 +126,8 @@ async def _scan_and_ingest(
             "images_skipped_hash": 0,
             "entries_ingested": 0,
             "matches_found": 0,
+            "dms_sent": 0,
+            "dms_failed": 0,
             "errors": 0,
         }
         loop = asyncio.get_running_loop()
@@ -276,7 +287,16 @@ async def _scan_and_ingest(
                             and m.get("bot_chat_id")
                             and m.get("dm_text")
                         ):
-                            await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
+                            dm_res = await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
+                            if dm_res.status == "sent":
+                                totals["dms_sent"] += 1
+                            else:
+                                totals["dms_failed"] += 1
+                            err_suffix = f" error={dm_res.error_message}" if dm_res.error_message else ""
+                            print(
+                                f"  [DM] subscription={m.get('subscription_id')} status={dm_res.status}{err_suffix}",
+                                flush=True,
+                            )
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)

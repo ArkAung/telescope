@@ -469,3 +469,23 @@ def test_rate_limiting_returns_429(tmp_path: Path) -> None:
     assert "retry-after" in r.headers
 
 
+def test_ingest_empty_heartbeat_updates_last_scan(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path, admin_api_key="test-admin-key")
+    assert client.get("/api/health").json()["last_scan"] is None
+
+    res = client.post(
+        "/api/ingest",
+        headers={"X-Admin-Key": "test-admin-key"},
+        json={"posts": [], "notify": False},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "completed"
+    assert body["posts_ingested"] == 0
+
+    health = client.get("/api/health").json()
+    assert health["last_scan"] is not None
+    assert health["last_scan"]["status"] == "completed"
+    assert health["last_scan"]["posts_checked"] == 0
+
+

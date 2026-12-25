@@ -357,7 +357,7 @@ class Database:
                 result.append(d)
             return result
 
-    def list_entries(self, limit: int = 5000) -> list[dict[str, Any]]:
+    def list_entries(self, limit: int = 50000) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
                 """

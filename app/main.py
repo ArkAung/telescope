@@ -292,7 +292,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         )
 
         # Immediately check existing indexed entries so users learn right away if already listed
-        recent_entries = db_.list_entries(limit=5000)
+        recent_entries = db_.list_entries(limit=50000)
         immediate_matches = await match_and_notify_for_entries(
             cfg_, db_, recent_entries, subscriptions=[sub]
         )

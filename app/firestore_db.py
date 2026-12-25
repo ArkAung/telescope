@@ -389,7 +389,7 @@ class FirestoreDatabase:
         )
         return [self._post_to_dict(doc.id, doc.to_dict() or {}) for doc in query.stream()]
 
-    def list_entries(self, limit: int = 5000) -> list[dict[str, Any]]:
+    def list_entries(self, limit: int = 50000) -> list[dict[str, Any]]:
         return self._load_all_entries()[:limit]
 
     def search_entries(

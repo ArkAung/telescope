@@ -219,3 +219,36 @@ async def test_bot_my_locale_custom_id_label(tmp_path: Path) -> None:
     assert "နံပါတ်အတို" not in watch_id_prompt.text
 
 
+async def test_unlinked_bot_dm_match_not_consumed_before_link(tmp_path: Path) -> None:
+    from app.pipeline import match_and_notify_for_entries
+
+    settings, db = _setup(tmp_path)
+    sub = db.create_subscription(
+        name="ALEX MORGAN",
+        normalized_name="ALEX MORGAN",
+        masked_identifier=None,
+        email="",
+        notify_channel="bot_dm",
+        bot_chat_id=None,
+        notify_once=True,
+    )
+
+    # Background scan runs before user has linked their chat -> pending_link
+    scan_matches = await match_and_notify_for_entries(settings, db, db.list_entries(), subscriptions=[sub])
+    assert len(scan_matches) == 1
+    assert scan_matches[0]["notification_status"] == "pending_link"
+
+    # Subscription must remain active so linking still delivers the alert
+    active_ids = [s["id"] for s in db.list_active_subscriptions()]
+    assert sub["id"] in active_ids
+
+    # User taps Start with link token -> match is immediately delivered
+    reply = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": {"id": 7007}, "text": f"/start {sub['bot_link_token']}"}}
+    )
+    assert reply is not None
+    assert "ALEX MORGAN" in reply.text
+    assert "match" in reply.text.lower()
+    assert sub["id"] not in [s["id"] for s in db.list_active_subscriptions()]
+
+

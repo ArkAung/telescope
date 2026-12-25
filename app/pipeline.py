@@ -61,13 +61,14 @@ async def match_and_notify_for_entries(
                 continue
 
             send_res = await send_match_notification(settings, sub, entry)
-            db.record_notification(
-                subscription_id=sub["id"],
-                entry_id=entry_id,
-                post_id=post_id,
-                status=send_res.status,
-                error_message=send_res.error_message,
-            )
+            if send_res.status != "pending_link":
+                db.record_notification(
+                    subscription_id=sub["id"],
+                    entry_id=entry_id,
+                    post_id=post_id,
+                    status=send_res.status,
+                    error_message=send_res.error_message,
+                )
             match_info: dict[str, Any] = {
                 "subscription_id": sub["id"],
                 "entry_id": entry_id,
@@ -86,7 +87,7 @@ async def match_and_notify_for_entries(
             if send_res.dm_text:
                 match_info["dm_text"] = send_res.dm_text
             matches.append(match_info)
-            if sub.get("notify_once", 1):
+            if sub.get("notify_once", 1) and send_res.status not in ("pending_link", "failed"):
                 db.mark_subscription_matched(sub["id"])
                 matched_once_sub_ids.add(sub_id)
 

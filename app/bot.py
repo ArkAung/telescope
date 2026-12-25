@@ -360,7 +360,7 @@ async def _create_watch_reply(
     from app.pipeline import match_and_notify_for_entries
 
     matches = await match_and_notify_for_entries(
-        settings, db, db.list_entries(limit=5000), subscriptions=[sub]
+        settings, db, db.list_entries(limit=50000), subscriptions=[sub]
     )
     if locale == "my":
         id_note = f" (နံပါတ်: {masked_id})" if masked_id else " (အမည်တစ်ခုတည်း)"
@@ -430,7 +430,7 @@ async def _handle_link(settings: Settings, db: Any, chat_id: str, code: str) -> 
     from app.pipeline import match_and_notify_for_entries
 
     matches = await match_and_notify_for_entries(
-        settings, db, db.list_entries(limit=5000), subscriptions=[linked]
+        settings, db, db.list_entries(limit=50000), subscriptions=[linked]
     )
     if locale == "my":
         id_note = f" (နံပါတ်: {linked['masked_identifier']})" if linked.get("masked_identifier") else " (အမည်တစ်ခုတည်း)"
