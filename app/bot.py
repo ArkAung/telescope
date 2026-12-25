@@ -411,7 +411,7 @@ def _stop_alerts_reply(db: Any, chat_id: str, locale: str = "en") -> str:
     count = db.unsubscribe_by_chat_id(chat_id)
     if locale == "my":
         if count == 0:
-            return "လက်ရှိဖွင့်ထားတဲ့ သတိပေးချက် မရှိပါ။"
+            return "လက်ရှိ စောင့်ကြည့်နေတဲ့ အမည် မရှိသေးပါ။"
         return f"သတိပေးချက် {count} ခုလုံးကို ရပ်တန့်လိုက်ပါပြီ။ ✅"
     if count == 0:
         return "You had no active alerts."
@@ -438,7 +438,7 @@ async def _handle_link(settings: Settings, db: Any, chat_id: str, code: str) -> 
                 f"{matches[0].get('dm_text', '')}"
             )
         return "\n".join([
-            f"{settings.app_name} သတိပေးချက် ဖွင့်ပြီးပါပြီ! ✅",
+            f"{settings.app_name} စတင်စောင့်ကြည့်နေပါပြီ! ✅",
             "",
             f"အမည်: {linked['name']}{id_note}",
             "",
