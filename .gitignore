@@ -7,6 +7,7 @@ __pycache__/
 .venv/
 venv/
 env/
+vendor/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -15,6 +16,10 @@ env/
 .env
 .env.local
 .env.*.local
+
+# Project-local deployment config (never commit to generic repo)
+.firebaserc
+firebase-applet-config.json
 
 # Local runtime data & downloaded images (never commit sensitive data)
 data/

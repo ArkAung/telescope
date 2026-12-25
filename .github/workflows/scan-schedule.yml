@@ -1,25 +1,45 @@
-name: Scheduled Scan Trigger
+name: Scheduled Scan Worker
 
 on:
   schedule:
-    # Runs once every 2 days at 02:00 UTC (10:00 SGT)
+    # Runs once every 2 days at 02:00 UTC
     - cron: "0 2 */2 * *"
   workflow_dispatch:
 
 jobs:
-  trigger-scan:
+  scan-and-ingest:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Telescope scan endpoint
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system libraries for OpenCV/RapidOCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 libgl1 libgomp1
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run OCR scan and ingest into Telescope
         env:
           TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
+          SOURCE_FEED_URL: ${{ secrets.SOURCE_FEED_URL }}
           ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+          BOT_API_BASE_URL: ${{ secrets.BOT_API_BASE_URL }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
-          if [ -z "$TELESCOPE_URL" ]; then
-            echo "TELESCOPE_URL secret is not configured; skipping remote trigger."
+          if [ -z "$TELESCOPE_URL" ] || [ -z "$SOURCE_FEED_URL" ]; then
+            echo "TELESCOPE_URL or SOURCE_FEED_URL secret is not configured; skipping scheduled scan."
             exit 0
           fi
-          curl --fail --silent --show-error \
-            -X POST \
-            -H "X-Admin-Key: ${ADMIN_API_KEY}" \
-            "${TELESCOPE_URL%/}/api/scan"
+          python scripts/scan_once.py --pages 2 --ingest-url "$TELESCOPE_URL"
