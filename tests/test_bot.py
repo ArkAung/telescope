@@ -252,3 +252,27 @@ async def test_unlinked_bot_dm_match_not_consumed_before_link(tmp_path: Path) ->
     assert sub["id"] not in [s["id"] for s in db.list_active_subscriptions()]
 
 
+async def test_bot_duplicate_alert_and_per_chat_limit(tmp_path: Path) -> None:
+    settings, db = _setup(tmp_path)
+    chat = {"id": 9191}
+
+    first = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "/watch CHRIS PARK"}})
+    assert first is not None and "alert active" in first.text.lower()
+
+    dup = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "/watch CHRIS PARK"}})
+    assert dup is not None and "already watching" in dup.text.lower()
+    assert len(db.list_subscriptions_by_chat_id("9191")) == 1
+
+    # Add 9 more unique alerts to reach the cap of 10
+    for i in range(2, 11):
+        res = await handle_bot_update_rich(
+            settings, db, {"message": {"chat": chat, "text": f"/watch PERSON {'ABCDEFGHIJ'[i - 1]}ONE"}}
+        )
+        assert res is not None and "alert active" in res.text.lower()
+    assert len(db.list_subscriptions_by_chat_id("9191")) == 10
+
+    over = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "/watch EXTRA NAME"}})
+    assert over is not None and "maximum of 10" in over.text.lower()
+    assert len(db.list_subscriptions_by_chat_id("9191")) == 10
+
+

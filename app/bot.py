@@ -338,6 +338,9 @@ def _run_search_reply(db: Any, args: str, locale: str = "en") -> str:
     return "\n".join(lines)
 
 
+MAX_ACTIVE_ALERTS_PER_CHAT = 10
+
+
 async def _create_watch_reply(
     settings: Settings,
     db: Any,
@@ -348,8 +351,33 @@ async def _create_watch_reply(
     locale = settings.app_locale
     b = _btns(locale)
     norm_name = normalize_name(raw_name)
+    display_name = raw_name.upper().strip()
+
+    existing = db.list_subscriptions_by_chat_id(chat_id)
+    for s in existing:
+        if (
+            s.get("normalized_name") == norm_name
+            and (s.get("masked_identifier") or None) == masked_id
+        ):
+            if locale == "my":
+                id_note = f" (နံပါတ်: {masked_id})" if masked_id else " (အမည်တစ်ခုတည်း)"
+                return f"ဒီအမည်ကို စောင့်ကြည့်စာရင်းထဲမှာ ထည့်ထားပြီးသား ဖြစ်ပါတယ်။ ✅\n\nအမည်: {display_name}{id_note}"
+            id_note = f" (ID: {masked_id})" if masked_id else " (name-only)"
+            return f"You are already watching {display_name}{id_note}."
+
+    if len(existing) >= MAX_ACTIVE_ALERTS_PER_CHAT:
+        if locale == "my":
+            return (
+                "စောင့်ကြည့်စာရင်း အများဆုံး ၁၀ ခု ပြည့်နေပါပြီ။ "
+                f"အသစ်ထည့်ချင်ရင် 「{b['stop']}」 ကိုနှိပ်ပြီး အရင်ရှင်းပေးပါ။"
+            )
+        return (
+            f"You already have the maximum of {MAX_ACTIVE_ALERTS_PER_CHAT} active alerts. "
+            f"Tap {b['stop']} to clear them before adding more."
+        )
+
     sub = db.create_subscription(
-        name=raw_name.upper().strip(),
+        name=display_name,
         normalized_name=norm_name,
         masked_identifier=masked_id,
         email="",
@@ -473,7 +501,7 @@ async def handle_bot_update_rich(
     message = payload.get("message") or payload.get("edited_message") or {}
     chat = message.get("chat") or {}
     chat_id_raw = chat.get("id")
-    text = (message.get("text") or "").strip()
+    text = (message.get("text") or "").strip()[:200]
     if chat_id_raw is None or not text:
         return None
 

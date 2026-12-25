@@ -12,7 +12,14 @@ def main() -> None:
     host = "0.0.0.0" if os.environ.get("K_SERVICE") else "127.0.0.1"
     if not os.environ.get("K_SERVICE"):
         print(f"Telescope listening on http://localhost:{port}")
-    uvicorn.run("app.main:app", host=host, port=port)
+    uvicorn.run(
+        "app.main:app",
+        host=host,
+        port=port,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        server_header=False,
+    )
 
 
 if __name__ == "__main__":

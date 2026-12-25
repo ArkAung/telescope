@@ -6,6 +6,8 @@ rules_version = '2';
 // - Collection subscriptions (ID: opaque random token) -> name: string, normalizedName: string, maskedIdentifier: string, notifyChannel: string, email: string, botChatId: string, botLinkToken: string, notifyOnce: bool, status: string, unsubscribeToken: string, createdAt: string, matchedAt: string (all server-managed; contains private contact info)
 // - Collection notifications (ID: {subscriptionId}_{postId}_{entryId}) -> subscriptionId: string, entryId: string, postId: number, status: string, errorMessage: string, sentAt: string (all server-managed)
 // - Collection scan_runs (ID: timestamp_hex) -> runId: string, startedAt: string, finishedAt: string, status: string, postsChecked: number, imagesProcessed: number, entriesExtracted: number, matchesFound: number, errorMessage: string (all server-managed)
+// - Collection bot_sessions (ID: chat_id string) -> chatId: string, state: string, pendingName: string, updatedAt: string (all server-managed)
+// - Collection meta (ID: stats | ingest_state | search_index) -> server-managed summary and compressed index documents
 //
 // Access Matrix:
 // - All reads and writes go strictly through the server-side FastAPI backend (google-cloud-firestore with runtime ADC, which bypasses client Security Rules).
@@ -30,6 +32,14 @@ service cloud.firestore {
     }
 
     match /scan_runs/{runId} {
+      allow read, write: if false;
+    }
+
+    match /bot_sessions/{chatId} {
+      allow read, write: if false;
+    }
+
+    match /meta/{docId} {
       allow read, write: if false;
     }
 

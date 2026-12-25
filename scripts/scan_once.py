@@ -33,12 +33,48 @@ def _ocr_image_bytes_rapidocr(image_bytes: bytes) -> dict[str, Any]:
     }
 
 
+async def _request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json: dict[str, Any] | None = None,
+    attempts: int = 3,
+) -> httpx.Response:
+    """Retry transient 502/503/504 and network errors with exponential backoff (never retries 4xx)."""
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = await client.request(method, url, headers=headers, json=json)
+            if resp.status_code in (502, 503, 504) and attempt < attempts - 1:
+                delay = 2.0 * (2**attempt)
+                print(f"  [RETRY] {method} {url} -> HTTP {resp.status_code}; waiting {delay:.0f}s", flush=True)
+                await asyncio.sleep(delay)
+                continue
+            return resp
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt >= attempts - 1:
+                raise
+            delay = 2.0 * (2**attempt)
+            print(f"  [RETRY] {method} {url} transport error ({exc}); waiting {delay:.0f}s", flush=True)
+            await asyncio.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 async def _fetch_ingest_state(
     client: httpx.AsyncClient,
     ingest_url: str,
     headers: dict[str, str],
 ) -> tuple[set[int], set[str]]:
-    resp = await client.get(f"{ingest_url.rstrip('/')}/api/ingest/state", headers=headers)
+    resp = await _request_with_retry(
+        client,
+        "GET",
+        f"{ingest_url.rstrip('/')}/api/ingest/state",
+        headers=headers,
+    )
     if resp.status_code == 404:
         return set(), set()
     resp.raise_for_status()
@@ -100,7 +136,9 @@ async def _scan_and_ingest(
         )
         if not pending_posts:
             if not backfill:
-                hb_resp = await client.post(
+                hb_resp = await _request_with_retry(
+                    client,
+                    "POST",
                     f"{ingest_url.rstrip('/')}/api/ingest",
                     headers=headers,
                     json={"posts": [], "notify": False},
@@ -255,7 +293,9 @@ async def _scan_and_ingest(
                         "images": images_out,
                     })
 
-                resp = await client.post(
+                resp = await _request_with_retry(
+                    client,
+                    "POST",
                     f"{ingest_url.rstrip('/')}/api/ingest",
                     headers=headers,
                     json={"posts": batch_payload, "notify": not backfill},

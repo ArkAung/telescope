@@ -117,3 +117,14 @@ def test_link_context_captions_respects_time_window() -> None:
     assert linked[0].context_caption == "List header"
     assert linked[1].context_caption == "List header"
     assert linked[2].context_caption == ""
+
+
+async def test_download_image_rejects_non_http_scheme() -> None:
+    import pytest
+
+    from app.scraper import download_image
+
+    with pytest.raises(ValueError, match="Unsupported image URL scheme"):
+        await download_image("file:///etc/passwd")
+    with pytest.raises(ValueError, match="Unsupported image URL scheme"):
+        await download_image("ftp://example.com/image.jpg")

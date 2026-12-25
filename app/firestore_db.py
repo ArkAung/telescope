@@ -24,7 +24,7 @@ from google.api_core.retry import Retry, if_exception_type
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.utils import generate_bot_link_token, matches_search_query, utc_now_iso
+from app.utils import generate_bot_link_token, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -728,12 +728,28 @@ class FirestoreDatabase:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         candidates = self._load_all_entries()
-        if masked_identifier:
-            target = masked_identifier.upper().strip()
-            candidates = [c for c in candidates if (c.get("masked_identifier") or "").upper() == target]
-        if query:
-            candidates = [c for c in candidates if matches_search_query(query, c.get("normalized_name", ""))]
-        return candidates[:limit]
+        target_id = masked_identifier.upper().strip() if masked_identifier else None
+        q_norm = " ".join((query or "").upper().split())
+        q_compact = q_norm.replace(" ", "")
+        q_tokens = [tok for tok in q_norm.split(" ") if tok]
+
+        results: list[dict[str, Any]] = []
+        for c in candidates:
+            if target_id and (c.get("masked_identifier") or "").upper() != target_id:
+                continue
+            if q_norm:
+                name_norm = " ".join((c.get("normalized_name") or "").upper().split())
+                name_compact = name_norm.replace(" ", "")
+                if (
+                    q_norm not in name_norm
+                    and q_compact not in name_compact
+                    and not (len(q_tokens) >= 2 and all(tok in name_compact for tok in q_tokens))
+                ):
+                    continue
+            results.append(c)
+            if len(results) >= limit:
+                break
+        return results
 
     # ── Subscriptions & Notifications ───────────────────────────────────────
 
@@ -1102,6 +1118,8 @@ class FirestoreDatabase:
                 except Exception as exc:
                     logger.warning("Could not persist subscription counts to meta/stats: %s", exc)
 
+            active_subs = max(0, active_subs)
+            matched_subs = max(0, matched_subs)
             result = {
                 "posts_count": posts_count,
                 "entries_count": entries_count,

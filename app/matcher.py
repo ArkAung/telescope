@@ -91,8 +91,14 @@ def name_similarity(n1: str, n2: str) -> float:
     if a == b:
         return 1.0
 
-    ratio_spaced = SequenceMatcher(None, a, b).ratio()
-    ratio_compact = SequenceMatcher(None, a.replace(" ", ""), b.replace(" ", "")).ratio()
+    a_compact = a.replace(" ", "")
+    b_compact = b.replace(" ", "")
+
+    sm_spaced = SequenceMatcher(None, a, b)
+    ratio_spaced = sm_spaced.ratio() if sm_spaced.quick_ratio() >= 0.65 else 0.0
+
+    sm_compact = SequenceMatcher(None, a_compact, b_compact)
+    ratio_compact = sm_compact.ratio() if sm_compact.quick_ratio() >= 0.65 else 0.0
 
     tokens_a = set(a.split())
     tokens_b = set(b.split())
@@ -121,11 +127,14 @@ def match_subscription(subscription: dict[str, Any], entry: dict[str, Any]) -> M
 
     sub_id = normalize_identifier(subscription.get("masked_identifier"))
     entry_id = normalize_identifier(entry.get("masked_identifier"))
-    sim = name_similarity(sub_name, entry_name)
 
     if sub_id:
         if entry_id:
+            # Check identifier distance before expensive fuzzy name matching
             dist = identifier_distance(sub_id, entry_id)
+            if dist > 1:
+                return None
+            sim = name_similarity(sub_name, entry_name)
             if dist == 0 and sim >= 0.70:
                 return MatchResult(
                     score=round(0.6 + 0.4 * sim, 4),
@@ -140,6 +149,7 @@ def match_subscription(subscription: dict[str, Any], entry: dict[str, Any]) -> M
                 )
             return None
         # Entry has no identifier (e.g. name-only numbered list)
+        sim = name_similarity(sub_name, entry_name)
         if sim >= 0.94:
             return MatchResult(
                 score=round(sim, 4),
@@ -149,6 +159,7 @@ def match_subscription(subscription: dict[str, Any], entry: dict[str, Any]) -> M
         return None
 
     # Subscription has no identifier (name-only watch)
+    sim = name_similarity(sub_name, entry_name)
     if sim >= 0.92:
         return MatchResult(
             score=round(sim, 4),

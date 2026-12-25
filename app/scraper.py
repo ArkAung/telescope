@@ -186,15 +186,36 @@ async def fetch_recent_posts(
     return link_context_captions(list(collected.values()))
 
 
-async def download_image(url: str, timeout: float = 25.0, retries: int = 2) -> bytes:
-    """Download an image with simple retry handling."""
+async def download_image(
+    url: str,
+    timeout: float = 25.0,
+    retries: int = 2,
+    max_bytes: int = 15_000_000,
+) -> bytes:
+    """Download an image with URL scheme validation, size cap, and simple retry handling."""
+    scheme = urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported image URL scheme: {scheme or 'empty'}")
+
     last_err: Exception | None = None
     async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True) as client:
         for attempt in range(retries + 1):
             try:
                 resp = await client.get(url)
                 resp.raise_for_status()
+                raw_len = resp.headers.get("content-length")
+                if raw_len:
+                    try:
+                        if int(raw_len) > max_bytes:
+                            raise ValueError(f"Image Content-Length {raw_len} exceeds cap {max_bytes}")
+                    except ValueError as size_err:
+                        if "exceeds cap" in str(size_err):
+                            raise
+                if len(resp.content) > max_bytes:
+                    raise ValueError(f"Image size {len(resp.content)} exceeds cap {max_bytes}")
                 return resp.content
+            except ValueError:
+                raise
             except Exception as exc:  # pragma: no cover - network retry
                 last_err = exc
                 logger.warning("Image download attempt %d failed for %s: %s", attempt + 1, url, exc)

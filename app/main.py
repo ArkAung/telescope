@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.bot import handle_bot_update_rich, main_menu_markup, send_bot_dm
 from app.config import Settings, get_settings
@@ -132,11 +133,13 @@ def _require_admin(cfg: Settings, provided: str | None) -> None:
 
 
 def _require_webhook_auth(cfg: Settings, request: Request) -> None:
-    if not cfg.has_webhook_auth:
+    if cfg.has_webhook_auth:
+        provided = request.headers.get(cfg.bot_webhook_header)
+        if not verify_secret(provided, cfg.bot_webhook_secret, cfg.bot_webhook_secret_sha256):
+            raise HTTPException(status_code=401, detail="Invalid webhook secret.")
         return
-    provided = request.headers.get(cfg.bot_webhook_header)
-    if not verify_secret(provided, cfg.bot_webhook_secret, cfg.bot_webhook_secret_sha256):
-        raise HTTPException(status_code=401, detail="Invalid webhook secret.")
+    if os.environ.get("K_SERVICE"):
+        raise HTTPException(status_code=503, detail="Webhook authentication is not configured.")
 
 
 def _enforce_rate_limit(
@@ -171,16 +174,27 @@ def _is_quota_error(exc: BaseException) -> bool:
     return False
 
 
-def _enforce_max_body(request: Request, max_bytes: int) -> None:
+async def _enforce_max_body(request: Request, max_bytes: int) -> None:
     raw_len = request.headers.get("content-length")
-    if not raw_len:
-        return
-    try:
-        content_len = int(raw_len)
-    except ValueError:
-        return
-    if content_len > max_bytes:
+    if raw_len:
+        try:
+            content_len = int(raw_len)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from None
+        if content_len < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if content_len > max_bytes:
+            raise HTTPException(status_code=413, detail="Request payload too large.")
+    body = await request.body()
+    if len(body) > max_bytes:
         raise HTTPException(status_code=413, detail="Request payload too large.")
+
+
+_MAX_BODY_BY_PATH = {
+    "/api/subscriptions": 16_384,
+    "/api/bot/webhook": 65_536,
+    "/api/ingest": 10_485_760,
+}
 
 
 def create_app(settings: Settings | None = None, db: Any | None = None) -> FastAPI:
@@ -210,10 +224,21 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     app.state.scheduler = scheduler
     app.state.limiter = limiter
 
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
         try:
+            if request.method in ("POST", "PUT", "PATCH"):
+                max_bytes = _MAX_BODY_BY_PATH.get(request.url.path, 1_048_576)
+                await _enforce_max_body(request, max_bytes)
             response = await call_next(request)
+        except HTTPException as exc:
+            response = JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
         except Exception as exc:
             if _is_quota_error(exc):
                 response = JSONResponse(
@@ -234,6 +259,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         proto = request.headers.get("x-forwarded-proto", "").lower()
         if request.url.scheme == "https" or proto == "https":
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if "cache-control" not in response.headers and response.status_code == 200:
+            path = request.url.path
+            if path.startswith("/static/img/"):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif path.startswith("/static/") or path == "/":
+                response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=3600"
         return response
 
     if STATIC_DIR.exists():
@@ -251,10 +282,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/health")
     async def health(
+        request: Request,
         response: Response,
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "health", limit=120, window_seconds=60)
         stats = db_.get_stats()
         response.headers["Cache-Control"] = "public, max-age=60"
         return {
@@ -281,12 +314,19 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     @app.post("/api/subscriptions", status_code=201)
     async def create_subscription(
         request: Request,
+        response: Response,
         payload: SubscriptionRequest,
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        _enforce_max_body(request, 16_384)
+        await _enforce_max_body(request, 16_384)
         _enforce_rate_limit(app.state.limiter, cfg_, request, "subscribe", limit=10, window_seconds=60)
+
+        if payload.notify_channel == "email" and os.environ.get("K_SERVICE") and cfg_.email_provider == "console":
+            raise HTTPException(
+                status_code=400,
+                detail="Email alerts are disabled on this deployment; use Bot DM alerts.",
+            )
 
         norm_name = normalize_name(payload.name)
         masked_id = None
@@ -323,6 +363,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         )
 
         link_token = sub.get("bot_link_token") if payload.notify_channel == "bot_dm" else None
+        response.headers["Cache-Control"] = "no-store"
         return {
             "id": sub["id"],
             "name": sub["name"],
@@ -340,11 +381,13 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     @app.get("/api/unsubscribe")
     async def api_unsubscribe(
         request: Request,
+        response: Response,
         token: str = Query(..., min_length=8),
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
+        response.headers["Cache-Control"] = "no-store"
         updated = db_.unsubscribe_by_token(token)
         if not updated:
             raise HTTPException(status_code=404, detail="Subscription token not found.")
@@ -372,6 +415,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             return HTMLResponse(
                 content=_simple_page(f"Unsubscribe — {cfg_.app_name}", body),
                 status_code=404,
+                headers={"Cache-Control": "no-store"},
             )
         safe_name = html.escape(updated["name"])
         body = (
@@ -379,7 +423,10 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             f"<p>Alerts for <strong>{safe_name}</strong> have been stopped.</p>"
             f'<p><a href="/">Back to {safe_app_name}</a></p>'
         )
-        return HTMLResponse(content=_simple_page(f"Unsubscribed — {cfg_.app_name}", body))
+        return HTMLResponse(
+            content=_simple_page(f"Unsubscribed — {cfg_.app_name}", body),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/search")
     async def search(
@@ -412,30 +459,62 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/posts")
     async def posts(
+        request: Request,
+        response: Response,
         limit: int = Query(default=20, ge=1, le=100),
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
         db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "posts", limit=30, window_seconds=60)
+        _require_admin(cfg_, x_admin_key)
+        response.headers["Cache-Control"] = "no-store"
         return {"posts": db_.list_recent_posts(limit=limit)}
 
     @app.post("/api/bot/webhook")
     async def bot_webhook(
         request: Request,
+        response: Response,
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        _enforce_max_body(request, 65_536)
+        await _enforce_max_body(request, 65_536)
         _enforce_rate_limit(app.state.limiter, cfg_, request, "webhook", limit=120, window_seconds=60)
         _require_webhook_auth(cfg_, request)
+        response.headers["Cache-Control"] = "no-store"
 
         payload = await request.json()
+        message = payload.get("message") or payload.get("edited_message") or {}
+        chat_id_raw = (message.get("chat") or {}).get("id")
+        if chat_id_raw is not None and cfg_.rate_limit_enabled:
+            allowed_chat, _ = app.state.limiter.check(
+                "webhook_chat", str(chat_id_raw), limit=25, window_seconds=60
+            )
+            if not allowed_chat:
+                slow_text = (
+                    "ခေတ္တ စောင့်ဆိုင်းပေးပါ။ စာတိုများ ဆက်တိုက် ပို့ဆောင်မှု များနေပါသည်။ 🙏"
+                    if cfg_.app_locale == "my"
+                    else "Please slow down a little and try again in a moment."
+                )
+                chat_target: int | str = (
+                    int(chat_id_raw) if str(chat_id_raw).lstrip("-").isdigit() else str(chat_id_raw)
+                )
+                return {
+                    "ok": True,
+                    "reply": slow_text,
+                    "method": "sendMessage",
+                    "chat_id": chat_target,
+                    "text": slow_text,
+                    "disable_web_page_preview": True,
+                    "reply_markup": main_menu_markup(cfg_.app_locale),
+                }
+
         try:
             res = await handle_bot_update_rich(cfg_, db_, payload)
         except Exception as exc:
             if not _is_quota_error(exc):
                 raise
             logger.warning("Bot webhook hit database quota limit; sending busy notice")
-            message = payload.get("message") or payload.get("edited_message") or {}
-            chat_id_raw = (message.get("chat") or {}).get("id")
             if chat_id_raw is None:
                 return {"ok": True, "reply": None}
             busy_text = (
@@ -443,7 +522,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
                 if cfg_.app_locale == "my"
                 else "Service is temporarily busy right now. Please try again shortly."
             )
-            chat_target: int | str = int(chat_id_raw) if str(chat_id_raw).lstrip("-").isdigit() else str(chat_id_raw)
+            chat_target = int(chat_id_raw) if str(chat_id_raw).lstrip("-").isdigit() else str(chat_id_raw)
             return {
                 "ok": True,
                 "reply": busy_text,
@@ -473,23 +552,27 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/ingest/state")
     async def ingest_state(
+        response: Response,
         x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         _require_admin(cfg_, x_admin_key)
+        response.headers["Cache-Control"] = "no-store"
         return db_.get_ingest_state()
 
     @app.post("/api/ingest")
     async def ingest(
         request: Request,
+        response: Response,
         payload: IngestRequest,
         x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        _enforce_max_body(request, 10_485_760)
+        await _enforce_max_body(request, 10_485_760)
         _require_admin(cfg_, x_admin_key)
+        response.headers["Cache-Control"] = "no-store"
         return await ingest_posts(
             cfg_,
             db_,

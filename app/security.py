@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -28,14 +29,24 @@ def verify_secret(
     return False
 
 
-def get_client_ip(headers: Mapping[str, str], fallback_host: str | None) -> str:
-    """Extract the originating client IP from X-Forwarded-For or socket metadata."""
+def get_client_ip(
+    headers: Mapping[str, str],
+    fallback_host: str | None,
+    trust_rightmost_xff: bool | None = None,
+) -> str:
+    """Extract the originating client IP from X-Forwarded-For or socket metadata.
+
+    On managed proxies like Cloud Run (K_SERVICE set), the edge proxy appends the real client IP
+    as the rightmost hop, so using the rightmost value prevents spoofing via forged leading hops.
+    """
     xff = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
     if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
-    return fallback_host or "unknown"
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            use_rightmost = bool(os.environ.get("K_SERVICE")) if trust_rightmost_xff is None else trust_rightmost_xff
+            chosen = parts[-1] if use_rightmost else parts[0]
+            return chosen[:64]
+    return (fallback_host or "unknown")[:64]
 
 
 class SlidingWindowLimiter:

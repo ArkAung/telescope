@@ -542,3 +542,98 @@ def test_quota_retry_error_returns_503_and_bot_webhook_busy_reply(tmp_path: Path
     assert "reply_markup" in body
 
 
+def test_xff_rightmost_prevents_rate_limit_spoofing_on_cloud_run(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("K_SERVICE", "telescope")
+    client, _ = _make_client(tmp_path, admin_api_key="adm-secret")
+    statuses = []
+    for i in range(11):
+        # Spoofed leading IP rotates every request, real rightmost hop stays constant
+        res = client.post(
+            "/api/subscriptions",
+            headers={"X-Forwarded-For": f"10.0.0.{i}, 203.0.113.9"},
+            json={"name": "Alex Morgan", "notify_channel": "bot_dm"},
+        )
+        statuses.append(res.status_code)
+    assert statuses[:10] == [201] * 10
+    assert statuses[10] == 429
+
+
+def test_posts_auth_webhook_fail_closed_and_email_disabled_on_cloud_run(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("K_SERVICE", "telescope")
+    client, _ = _make_client(tmp_path, admin_api_key="adm-secret", bot_webhook_secret=None)
+
+    assert client.get("/api/posts").status_code == 401
+    ok_posts = client.get("/api/posts", headers={"X-Admin-Key": "adm-secret"})
+    assert ok_posts.status_code == 200
+    assert ok_posts.headers.get("cache-control") == "no-store"
+
+    # Webhook fails closed when secret is unset on Cloud Run
+    assert client.post("/api/bot/webhook", json={"message": {"chat": {"id": 1}, "text": "/start"}}).status_code == 503
+
+    # Email alerts rejected on Cloud Run when email_provider=console
+    email_res = client.post(
+        "/api/subscriptions",
+        json={"name": "Alex Morgan", "notify_channel": "email", "email": "alex@example.com"},
+    )
+    assert email_res.status_code == 400
+
+    # Valid bot_dm subscription returns Cache-Control: no-store
+    sub_res = client.post(
+        "/api/subscriptions",
+        json={"name": "Alex Morgan", "notify_channel": "bot_dm"},
+    )
+    assert sub_res.status_code == 201
+    assert sub_res.headers.get("cache-control") == "no-store"
+
+
+def test_oversized_body_without_content_length_and_invalid_content_length(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    huge_payload = b'{"name": "' + (b"A" * 20_000) + b'", "notify_channel": "bot_dm"}'
+    res_huge = client.post(
+        "/api/subscriptions",
+        content=huge_payload,
+        headers={"Content-Type": "application/json"},
+    )
+    assert res_huge.status_code == 413
+
+    res_bad_len = client.post(
+        "/api/subscriptions",
+        content=b'{"name": "Alex Morgan"}',
+        headers={"Content-Type": "application/json", "Content-Length": "abc"},
+    )
+    assert res_bad_len.status_code == 400
+
+
+def test_bot_webhook_per_chat_rate_limit(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path, bot_webhook_secret="wh-secret")
+    last_body: dict[str, object] = {}
+    for _ in range(26):
+        res = client.post(
+            "/api/bot/webhook",
+            headers={"X-Bot-Webhook-Secret": "wh-secret"},
+            json={"message": {"chat": {"id": 8888}, "text": "/help"}},
+        )
+        assert res.status_code == 200
+        last_body = res.json()
+    assert last_body.get("method") == "sendMessage"
+    assert "slow down" in str(last_body.get("text", "")).lower()
+
+
+def test_static_cache_control_and_gzip_compression(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    home = client.get("/", headers={"Accept-Encoding": "gzip"})
+    assert home.status_code == 200
+    assert "max-age=300" in home.headers.get("cache-control", "")
+    assert home.headers.get("content-encoding") == "gzip"
+    assert home.headers.get("x-content-type-options") == "nosniff"
+
+    img = client.get("/static/img/mascot-watch.webp")
+    assert img.status_code == 200
+    assert img.headers.get("cache-control") == "public, max-age=86400"
+
+    js = client.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
+    assert js.status_code == 200
+    assert js.headers.get("content-encoding") == "gzip"
+    assert "max-age=300" in js.headers.get("cache-control", "")
+
+

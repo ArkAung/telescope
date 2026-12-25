@@ -8,6 +8,9 @@ on:
     - cron: "10 10 * * 5"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: scan-worker
   cancel-in-progress: false
