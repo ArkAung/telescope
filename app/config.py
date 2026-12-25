@@ -17,6 +17,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Branding / localization
+    app_name: str = "Telescope"
+    app_locale: Literal["en", "my"] = "en"
+
     # Web feed source
     source_feed_url: str = ""
     source_label: str = "Document Feed"

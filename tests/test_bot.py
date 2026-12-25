@@ -155,3 +155,41 @@ async def test_bot_guided_button_flows(tmp_path: Path) -> None:
     assert r and "Cancelled" in r.text and r.reply_markup and r.reply_markup["keyboard"][0][0]["text"] == BTN_SEARCH
     assert db.get_bot_session("4004") is None
 
+
+async def test_bot_my_locale_buttons_and_brand_name(tmp_path: Path) -> None:
+    _, db = _setup(tmp_path)
+    settings = Settings(
+        data_dir=str(tmp_path),
+        app_name="Wait & Watch",
+        app_locale="my",
+        source_label="Published Lists",
+        bot_api_base_url="",
+        bot_token=None,
+    )
+    chat = {"id": 5005}
+
+    start_res = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "/start"}})
+    assert start_res is not None
+    assert "Wait & Watch" in start_res.text
+    assert "Telescope" not in start_res.text
+    assert start_res.reply_markup
+    row0 = start_res.reply_markup["keyboard"][0]
+    assert row0[0]["text"] == "🔍 အမည်ရှာရန်"
+    assert row0[1]["text"] == "🔔 စောင့်ကြည့်ရန်"
+
+    # Guided watch flow in localized mode
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "🔔 စောင့်ကြည့်ရန်"}})
+    prompt_id = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "TAYLOR LEE"}})
+    assert prompt_id and "TAYLOR LEE" in prompt_id.text
+    saved = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "✅ မထည့်ပါ (အမည်တစ်ခုတည်း)"}})
+    assert saved and "TAYLOR LEE" in saved.text
+
+    # Guided search flow in localized mode
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "🔍 အမည်ရှာရန်"}})
+    found = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "ALEX"}})
+    assert found and "ALEX MORGAN" in found.text and "တွေ့ရှိသည့်" in found.text
+
+    dm = format_match_dm(db.list_entries()[0], "Published Lists", app_name="Wait & Watch", locale="my")
+    assert "Wait & Watch" in dm and "Telescope" not in dm
+
+

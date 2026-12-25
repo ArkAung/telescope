@@ -63,6 +63,11 @@
       currentSourceLabel = data.source_label || "Document Feed";
       currentBotHandle = data.bot_handle || "";
       currentBotDeepLinkBase = data.bot_deep_link_base || "";
+      if (data.app_name) {
+        const titleEl = document.querySelector(".brand-title");
+        if (titleEl) titleEl.textContent = data.app_name;
+        document.title = `${data.app_name} — List Alerts`;
+      }
       document.getElementById("pillSource").textContent = `Watching ${currentSourceLabel}`;
       const scanBtn = document.getElementById("scanNowBtn");
       if (scanBtn) {

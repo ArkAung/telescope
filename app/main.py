@@ -132,6 +132,8 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         stats = db_.get_stats()
         return {
             "status": "ok",
+            "app_name": cfg_.app_name,
+            "app_locale": cfg_.app_locale,
             "source_label": cfg_.source_label,
             "source_configured": bool(cfg_.source_feed_url.strip()),
             "storage_backend": cfg_.effective_storage_backend,
@@ -218,7 +220,9 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     async def unsubscribe_page(
         token: str = Query(..., min_length=8),
         db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
     ) -> HTMLResponse:
+        safe_app_name = html.escape(cfg_.app_name)
         updated = db_.unsubscribe_by_token(token)
         if not updated:
             body = (
@@ -226,16 +230,16 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
                 "<p>This unsubscribe link is invalid or has already been removed.</p>"
             )
             return HTMLResponse(
-                content=_simple_page("Unsubscribe — Telescope", body),
+                content=_simple_page(f"Unsubscribe — {cfg_.app_name}", body),
                 status_code=404,
             )
         safe_name = html.escape(updated["name"])
         body = (
             "<h1>You are unsubscribed</h1>"
             f"<p>Alerts for <strong>{safe_name}</strong> have been stopped.</p>"
-            '<p><a href="/">Back to Telescope</a></p>'
+            f'<p><a href="/">Back to {safe_app_name}</a></p>'
         )
-        return HTMLResponse(content=_simple_page("Unsubscribed — Telescope", body))
+        return HTMLResponse(content=_simple_page(f"Unsubscribed — {cfg_.app_name}", body))
 
     @app.get("/api/search")
     async def search(

@@ -121,7 +121,12 @@ async def send_match_notification(
     """Dispatch match notification via Bot DM or configured Email provider."""
     channel = subscription.get("notify_channel") or "email"
     if channel == "bot_dm":
-        dm_text = format_match_dm(entry, settings.source_label)
+        dm_text = format_match_dm(
+            entry,
+            settings.source_label,
+            app_name=settings.app_name,
+            locale=settings.app_locale,
+        )
         res = await send_bot_dm(settings, subscription.get("bot_chat_id"), dm_text)
         return SendResult(status=res.status, error_message=res.error_message, dm_text=dm_text)
 
