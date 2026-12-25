@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-import numpy as np
-from PIL import Image, ImageOps
 
 from app.matcher import normalize_identifier, normalize_name
 
@@ -490,8 +488,11 @@ def parse_ocr_boxes(boxes: list[OcrBox], page_height: float = 800.0, ocr_engine:
     )
 
 
-def preprocess_image(image_bytes: bytes, scale: float = 1.0, autocontrast: bool = False) -> tuple[np.ndarray, int]:
+def preprocess_image(image_bytes: bytes, scale: float = 1.0, autocontrast: bool = False) -> tuple[Any, int]:
     """Load image bytes and optionally upscale + normalize contrast for small scans."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     if scale != 1.0 and max(img.size) < 1600:
         new_size = (int(img.width * scale), int(img.height * scale))
@@ -504,6 +505,9 @@ def preprocess_image(image_bytes: bytes, scale: float = 1.0, autocontrast: bool 
 
 def extract_with_rapidocr(image_bytes: bytes, scale: float = 1.0, autocontrast: bool = False) -> OcrPageResult:
     """Run local RapidOCR on an image and parse structured entries."""
+    import numpy as np
+    from PIL import Image
+
     arr, height = preprocess_image(image_bytes, scale=scale, autocontrast=autocontrast)
     ocr = _get_rapid_ocr()
     # Disable angle classifier: portrait document scans are upright and cls can flip short ID cells

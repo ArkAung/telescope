@@ -1,4 +1,4 @@
-"""End-to-end scan pipeline: scrape -> OCR -> persist -> match -> notify."""
+"""End-to-end scan and ingest pipeline: scrape -> OCR -> persist -> match -> notify."""
 
 from __future__ import annotations
 
@@ -8,10 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import Settings
-from app.db import Database
 from app.matcher import match_subscription
 from app.notifier import send_match_notification
-from app.ocr import extract_entries_from_image
 from app.scraper import download_image, fetch_recent_posts
 
 logger = logging.getLogger(__name__)
@@ -22,7 +20,7 @@ _scan_lock = asyncio.Lock()
 
 @dataclass
 class ScanSummary:
-    run_id: int
+    run_id: int | str
     status: str
     posts_checked: int = 0
     images_processed: int = 0
@@ -33,7 +31,7 @@ class ScanSummary:
 
 async def match_and_notify_for_entries(
     settings: Settings,
-    db: Database,
+    db: Any,
     entries: list[dict[str, Any]],
     subscriptions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -46,10 +44,10 @@ async def match_and_notify_for_entries(
         return []
 
     matches: list[dict[str, Any]] = []
-    matched_once_sub_ids: set[int] = set()
+    matched_once_sub_ids: set[str] = set()
 
     for sub in active_subs:
-        sub_id = int(sub["id"])
+        sub_id = str(sub["id"])
         for entry in entries:
             if sub_id in matched_once_sub_ids:
                 break
@@ -57,44 +55,124 @@ async def match_and_notify_for_entries(
             if not result:
                 continue
 
-            entry_id = int(entry["id"])
+            entry_id = entry["id"]
             post_id = int(entry["post_id"])
-            if db.has_notification(sub_id, post_id, entry_id):
+            if db.has_notification(sub["id"], post_id, entry_id):
                 continue
 
             send_res = await send_match_notification(settings, sub, entry)
             db.record_notification(
-                subscription_id=sub_id,
+                subscription_id=sub["id"],
                 entry_id=entry_id,
                 post_id=post_id,
                 status=send_res.status,
                 error_message=send_res.error_message,
             )
-            matches.append(
-                {
-                    "subscription_id": sub_id,
-                    "entry_id": entry_id,
-                    "post_id": post_id,
-                    "name": entry.get("raw_name"),
-                    "masked_identifier": entry.get("masked_identifier"),
-                    "list_date": entry.get("list_date"),
-                    "list_type": entry.get("list_type"),
-                    "source_url": entry.get("source_url") or "",
-                    "score": result.score,
-                    "reason": result.reason,
-                    "notification_status": send_res.status,
-                }
-            )
+            match_info: dict[str, Any] = {
+                "subscription_id": sub["id"],
+                "entry_id": entry_id,
+                "post_id": post_id,
+                "name": entry.get("raw_name"),
+                "masked_identifier": entry.get("masked_identifier"),
+                "list_date": entry.get("list_date"),
+                "list_type": entry.get("list_type"),
+                "source_url": entry.get("source_url") or "",
+                "notify_channel": sub.get("notify_channel") or "email",
+                "bot_chat_id": sub.get("bot_chat_id"),
+                "score": result.score,
+                "reason": result.reason,
+                "notification_status": send_res.status,
+            }
+            if send_res.dm_text:
+                match_info["dm_text"] = send_res.dm_text
+            matches.append(match_info)
             if sub.get("notify_once", 1):
-                db.mark_subscription_matched(sub_id)
+                db.mark_subscription_matched(sub["id"])
                 matched_once_sub_ids.add(sub_id)
 
     return matches
 
 
+async def ingest_posts(
+    settings: Settings,
+    db: Any,
+    posts_payload: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Persist pre-extracted posts/entries pushed by an external OCR worker and notify matches."""
+    run_id = db.start_scan_run()
+    posts_ingested = 0
+    images_ingested = 0
+    entries_ingested = 0
+    new_entries: list[dict[str, Any]] = []
+
+    try:
+        for post in posts_payload:
+            post_id = int(post["post_id"])
+            images = post.get("images") or []
+            status = post.get("status") or ("processed" if images else "no_media")
+            db.upsert_post(
+                post_id=post_id,
+                source_name=post.get("source_name") or "feed",
+                source_url=post.get("source_url") or "",
+                posted_at=post.get("posted_at"),
+                caption=post.get("caption") or "",
+                context_caption=post.get("context_caption") or "",
+                photo_count=int(post.get("photo_count", len(images))),
+                doc_count=int(post.get("doc_count", 0)),
+                status=status,
+            )
+            posts_ingested += 1
+            for img in images:
+                stored = db.replace_post_image_entries(
+                    post_id=post_id,
+                    image_index=int(img.get("image_index", 0)),
+                    image_url=img.get("image_url") or "",
+                    doc_type=img.get("doc_type") or "non_list",
+                    list_date=img.get("list_date"),
+                    ocr_engine=img.get("ocr_engine") or "external",
+                    entries=img.get("entries") or [],
+                )
+                for row in stored:
+                    row.setdefault("source_url", post.get("source_url") or "")
+                images_ingested += 1
+                entries_ingested += len(stored)
+                new_entries.extend(stored)
+
+        matches = await match_and_notify_for_entries(settings, db, new_entries)
+        db.finish_scan_run(
+            run_id=run_id,
+            status="completed",
+            posts_checked=posts_ingested,
+            images_processed=images_ingested,
+            entries_extracted=entries_ingested,
+            matches_found=len(matches),
+        )
+        return {
+            "run_id": run_id,
+            "status": "completed",
+            "posts_ingested": posts_ingested,
+            "images_ingested": images_ingested,
+            "entries_ingested": entries_ingested,
+            "matches_found": len(matches),
+            "matches": matches,
+        }
+    except Exception as exc:
+        logger.exception("Ingest run %s failed", run_id)
+        db.finish_scan_run(
+            run_id=run_id,
+            status="failed",
+            posts_checked=posts_ingested,
+            images_processed=images_ingested,
+            entries_extracted=entries_ingested,
+            matches_found=0,
+            error_message=str(exc),
+        )
+        raise
+
+
 async def run_scan(
     settings: Settings,
-    db: Database,
+    db: Any,
     max_pages: int | None = None,
     force_reprocess: bool = False,
     feed_url_override: str | None = None,
@@ -225,7 +303,7 @@ async def run_scan(
                 errors=errors,
             )
         except Exception as exc:
-            logger.exception("Scan run %d failed", run_id)
+            logger.exception("Scan run %s failed", run_id)
             db.finish_scan_run(
                 run_id=run_id,
                 status="failed",
@@ -246,6 +324,8 @@ async def run_scan(
 
 
 async def _run_ocr_async(settings: Settings, img_bytes: bytes):
+    from app.ocr import extract_entries_from_image, extract_with_rapidocr
+
     provider = settings.effective_ocr_provider
     if provider == "gemini":
         return await extract_entries_from_image(
@@ -254,6 +334,10 @@ async def _run_ocr_async(settings: Settings, img_bytes: bytes):
             gemini_api_key=settings.gemini_api_key,
             gemini_model=settings.gemini_model,
         )
-    return await asyncio.to_thread(
-        lambda: __import__("app.ocr", fromlist=["extract_with_rapidocr"]).extract_with_rapidocr(img_bytes)
-    )
+    try:
+        return await asyncio.to_thread(extract_with_rapidocr, img_bytes)
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local OCR dependencies (RapidOCR/numpy/Pillow) are not installed in this runtime. "
+            "Use the external scan worker (/api/ingest) or configure GEMINI_API_KEY."
+        ) from exc

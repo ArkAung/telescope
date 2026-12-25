@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from app.config import Settings
-from app.db import Database
 from app.pipeline import run_scan
 
 logger = logging.getLogger(__name__)
 
 
 class ScanScheduler:
-    def __init__(self, settings: Settings, db: Database) -> None:
+    def __init__(self, settings: Settings, db: Any) -> None:
         self.settings = settings
         self.db = db
         self.next_run_at: str | None = None

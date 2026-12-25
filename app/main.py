@@ -1,4 +1,4 @@
-"""FastAPI application for Telescope (document image OCR & name-alert watcher)."""
+"""FastAPI application for Telescope (document image OCR & alert watcher)."""
 
 from __future__ import annotations
 
@@ -6,18 +6,19 @@ import html
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from app.bot import handle_bot_update, send_bot_dm
 from app.config import Settings, get_settings
-from app.db import Database
 from app.matcher import normalize_identifier, normalize_name
-from app.pipeline import match_and_notify_for_entries, run_scan
+from app.pipeline import ingest_posts, match_and_notify_for_entries, run_scan
 from app.scheduler import ScanScheduler
+from app.storage import create_database
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,16 +32,9 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class SubscriptionRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     identifier: str | None = Field(default=None, max_length=30)
-    email: str = Field(..., min_length=5, max_length=160)
+    notify_channel: Literal["bot_dm", "email"] = "bot_dm"
+    email: str | None = Field(default=None, max_length=160)
     notify_once: bool = True
-
-    @field_validator("email")
-    @classmethod
-    def validate_email(cls, v: str) -> str:
-        cleaned = v.strip().lower()
-        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
-            raise ValueError("Please enter a valid email address.")
-        return cleaned
 
     @field_validator("name")
     @classmethod
@@ -56,9 +50,45 @@ class ScanRequest(BaseModel):
     force_reprocess: bool = False
 
 
-def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
+class IngestImagePayload(BaseModel):
+    image_index: int = Field(default=0, ge=0)
+    image_url: str = ""
+    doc_type: str = "non_list"
+    list_date: str | None = None
+    ocr_engine: str = "external"
+    entries: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class IngestPostPayload(BaseModel):
+    post_id: int
+    source_name: str = "feed"
+    source_url: str = ""
+    posted_at: str | None = None
+    caption: str = ""
+    context_caption: str = ""
+    photo_count: int = 0
+    doc_count: int = 0
+    status: str | None = None
+    images: list[IngestImagePayload] = Field(default_factory=list)
+
+
+class IngestRequest(BaseModel):
+    posts: list[IngestPostPayload] = Field(default_factory=list)
+
+
+def _build_bot_deep_link(cfg: Settings, link_token: str | None) -> str | None:
+    if not link_token:
+        return None
+    base = cfg.bot_deep_link_base.strip().rstrip("/")
+    handle = cfg.bot_handle.strip().lstrip("@")
+    if base and handle:
+        return f"{base}/{handle}?start={link_token}"
+    return None
+
+
+def create_app(settings: Settings | None = None, db: Any | None = None) -> FastAPI:
     cfg = settings or get_settings()
-    database = db or Database(cfg.db_path)
+    database = db or create_database(cfg)
     scheduler = ScanScheduler(cfg, database)
 
     @asynccontextmanager
@@ -71,7 +101,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     app = FastAPI(
         title="Telescope — Document Image List Alerts",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -81,7 +111,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    def get_db() -> Database:
+    def get_db() -> Any:
         return app.state.db
 
     def get_cfg() -> Settings:
@@ -93,7 +123,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     @app.get("/api/health")
     async def health(
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         stats = db_.get_stats()
@@ -101,6 +131,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             "status": "ok",
             "source_label": cfg_.source_label,
             "source_configured": bool(cfg_.source_feed_url.strip()),
+            "storage_backend": cfg_.effective_storage_backend,
+            "bot_handle": cfg_.bot_handle.lstrip("@") if cfg_.bot_handle else "",
+            "bot_deep_link_base": cfg_.bot_deep_link_base.rstrip("/") if cfg_.bot_deep_link_base else "",
             "scan_interval_hours": cfg_.scan_interval_hours,
             "ocr_provider": cfg_.effective_ocr_provider,
             "email_provider": cfg_.email_provider,
@@ -112,7 +145,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     @app.post("/api/subscriptions", status_code=201)
     async def create_subscription(
         payload: SubscriptionRequest,
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         norm_name = normalize_name(payload.name)
@@ -128,11 +161,18 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                     ),
                 )
 
+        cleaned_email = ""
+        if payload.notify_channel == "email":
+            cleaned_email = (payload.email or "").strip().lower()
+            if "@" not in cleaned_email or "." not in cleaned_email.split("@")[-1]:
+                raise HTTPException(status_code=422, detail="Please enter a valid email address.")
+
         sub = db_.create_subscription(
             name=payload.name.upper().strip(),
             normalized_name=norm_name,
             masked_identifier=masked_id,
-            email=payload.email,
+            email=cleaned_email,
+            notify_channel=payload.notify_channel,
             notify_once=payload.notify_once,
         )
 
@@ -142,11 +182,15 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             cfg_, db_, recent_entries, subscriptions=[sub]
         )
 
+        link_token = sub.get("bot_link_token") if payload.notify_channel == "bot_dm" else None
         return {
             "id": sub["id"],
             "name": sub["name"],
             "masked_identifier": sub["masked_identifier"],
-            "email": sub["email"],
+            "notify_channel": sub.get("notify_channel", payload.notify_channel),
+            "email": sub.get("email") or None,
+            "bot_link_token": link_token,
+            "bot_deep_link": _build_bot_deep_link(cfg_, link_token),
             "notify_once": bool(sub["notify_once"]),
             "status": "matched" if (immediate_matches and sub["notify_once"]) else "active",
             "immediate_matches": immediate_matches,
@@ -156,7 +200,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     @app.get("/api/unsubscribe")
     async def api_unsubscribe(
         token: str = Query(..., min_length=8),
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
     ) -> dict[str, Any]:
         updated = db_.unsubscribe_by_token(token)
         if not updated:
@@ -170,7 +214,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     @app.get("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
     async def unsubscribe_page(
         token: str = Query(..., min_length=8),
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
     ) -> HTMLResponse:
         updated = db_.unsubscribe_by_token(token)
         if not updated:
@@ -185,7 +229,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         safe_name = html.escape(updated["name"])
         body = (
             "<h1>You are unsubscribed</h1>"
-            f"<p>Email alerts for <strong>{safe_name}</strong> have been stopped.</p>"
+            f"<p>Alerts for <strong>{safe_name}</strong> have been stopped.</p>"
             '<p><a href="/">Back to Telescope</a></p>'
         )
         return HTMLResponse(content=_simple_page("Unsubscribed — Telescope", body))
@@ -195,7 +239,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         q: str = Query(default="", max_length=100),
         identifier: str = Query(default="", max_length=30),
         limit: int = Query(default=50, ge=1, le=200),
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
     ) -> dict[str, Any]:
         masked = None
         if identifier.strip():
@@ -212,15 +256,42 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     @app.get("/api/posts")
     async def posts(
         limit: int = Query(default=20, ge=1, le=100),
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
     ) -> dict[str, Any]:
         return {"posts": db_.list_recent_posts(limit=limit)}
+
+    @app.post("/api/bot/webhook")
+    async def bot_webhook(
+        request: Request,
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        if cfg_.bot_webhook_secret:
+            provided = request.headers.get(cfg_.bot_webhook_header)
+            if provided != cfg_.bot_webhook_secret:
+                raise HTTPException(status_code=401, detail="Invalid webhook secret.")
+        payload = await request.json()
+        chat_id, reply = await handle_bot_update(cfg_, db_, payload)
+        if chat_id and reply:
+            await send_bot_dm(cfg_, chat_id, reply)
+        return {"ok": True, "reply": reply}
+
+    @app.post("/api/ingest")
+    async def ingest(
+        payload: IngestRequest,
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        return await ingest_posts(cfg_, db_, [p.model_dump() for p in payload.posts])
 
     @app.post("/api/scan")
     async def trigger_scan(
         payload: ScanRequest | None = None,
         x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
-        db_: Database = Depends(get_db),
+        db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:

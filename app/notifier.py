@@ -1,4 +1,4 @@
-"""Pluggable email notification sender (console, Resend API, or SMTP)."""
+"""Pluggable notification sender supporting Bot DM (default) and Email (console, Resend, SMTP)."""
 
 from __future__ import annotations
 
@@ -11,24 +11,17 @@ from typing import Any
 
 import httpx
 
+from app.bot import LIST_TYPE_LABELS, format_match_dm, send_bot_dm
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
-LIST_TYPE_LABELS = {
-    "category_table": "Category Table",
-    "id_table": "ID Table",
-    "dated_id_table": "Dated ID Table",
-    "numbered_list": "Numbered List",
-    "non_list": "Notice",
-    "unknown": "Published List",
-}
-
 
 @dataclass
 class SendResult:
-    status: str  # "sent" | "logged_only" | "failed"
+    status: str  # "sent" | "logged_only" | "pending_link" | "failed"
     error_message: str | None = None
+    dm_text: str | None = None
 
 
 def build_match_email(
@@ -125,16 +118,24 @@ async def send_match_notification(
     subscription: dict[str, Any],
     entry: dict[str, Any],
 ) -> SendResult:
-    """Send match notification using the configured email provider."""
+    """Dispatch match notification via Bot DM or configured Email provider."""
+    channel = subscription.get("notify_channel") or "email"
+    if channel == "bot_dm":
+        dm_text = format_match_dm(entry, settings.source_label)
+        res = await send_bot_dm(settings, subscription.get("bot_chat_id"), dm_text)
+        return SendResult(status=res.status, error_message=res.error_message, dm_text=dm_text)
+
     subject, plain_text, html_body = build_match_email(
         subscription=subscription,
         entry=entry,
         source_label=settings.source_label,
         base_url=settings.base_url,
     )
-    recipient = subscription["email"]
-    provider = settings.email_provider
+    recipient = subscription.get("email") or ""
+    if not recipient:
+        return SendResult(status="failed", error_message="Missing email address")
 
+    provider = settings.email_provider
     if (
         provider == "console"
         or (provider == "resend" and not settings.resend_api_key)
