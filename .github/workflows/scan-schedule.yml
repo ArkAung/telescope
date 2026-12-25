@@ -1,0 +1,25 @@
+name: Scheduled Scan Trigger
+
+on:
+  schedule:
+    # Runs once every 2 days at 02:00 UTC (10:00 SGT)
+    - cron: "0 2 */2 * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Telescope scan endpoint
+        env:
+          TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
+          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+        run: |
+          if [ -z "$TELESCOPE_URL" ]; then
+            echo "TELESCOPE_URL secret is not configured; skipping remote trigger."
+            exit 0
+          fi
+          curl --fail --silent --show-error \
+            -X POST \
+            -H "X-Admin-Key: ${ADMIN_API_KEY}" \
+            "${TELESCOPE_URL%/}/api/scan"
