@@ -1,4 +1,4 @@
-"""Unit tests for FirestoreDatabase meta-document and in-memory caching."""
+"""Unit tests for FirestoreDatabase meta-document, search index, and session caching."""
 
 from __future__ import annotations
 
@@ -14,10 +14,15 @@ class ResourceExhausted(Exception):
     """Test double matching google.api_core.exceptions.ResourceExhausted by name."""
 
 
+class RetryError(Exception):
+    """Test double matching google.api_core.exceptions.RetryError by name."""
+
+
 @dataclass
 class _FakeSnap:
     id: str
     _data: dict[str, Any] | None
+    reference: Any = None
 
     @property
     def exists(self) -> bool:
@@ -33,10 +38,12 @@ class _FakeAggResult:
 
 
 class _FakeCountQuery:
-    def __init__(self, value: int) -> None:
+    def __init__(self, collection: _FakeCollection, value: int) -> None:
+        self._collection = collection
         self._value = value
 
-    def get(self) -> list[list[_FakeAggResult]]:
+    def get(self, **_kwargs: Any) -> list[list[_FakeAggResult]]:
+        self._collection.count_calls += 1
         return [[_FakeAggResult(self._value)]]
 
 
@@ -72,19 +79,29 @@ class _FakeQuery:
                     ok = False
                     break
             if ok:
-                snaps.append(_FakeSnap(doc_id, data))
+                snaps.append(_FakeSnap(doc_id, data, reference=_FakeDocRef(self._collection, doc_id)))
         if self._order_field:
             snaps.sort(key=lambda s: str(s.to_dict().get(self._order_field) or ""), reverse=self._order_desc)
         if self._limit is not None:
             snaps = snaps[: self._limit]
         return snaps
 
-    def stream(self) -> list[_FakeSnap]:
+    def stream(self, **_kwargs: Any) -> list[_FakeSnap]:
         self._collection.stream_calls += 1
         return self._matches()
 
     def count(self) -> _FakeCountQuery:
-        return _FakeCountQuery(len(self._matches()))
+        return _FakeCountQuery(self._collection, len(self._matches()))
+
+
+def _apply_updates(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(existing)
+    for k, v in updates.items():
+        if type(v).__name__ == "Increment":
+            merged[k] = int(merged.get(k, 0)) + int(v.value)
+        else:
+            merged[k] = v
+    return merged
 
 
 class _FakeDocRef:
@@ -92,24 +109,27 @@ class _FakeDocRef:
         self._collection = collection
         self.id = doc_id
 
-    def get(self) -> _FakeSnap:
+    @property
+    def reference(self) -> _FakeDocRef:
+        return self
+
+    def get(self, **_kwargs: Any) -> _FakeSnap:
         self._collection.get_calls += 1
         return _FakeSnap(self.id, self._collection.docs.get(self.id))
 
-    def set(self, data: dict[str, Any], merge: bool = False) -> None:
+    def set(self, data: dict[str, Any], merge: bool = False, **_kwargs: Any) -> None:
+        self._collection.set_calls += 1
         if merge and self.id in self._collection.docs:
-            merged = dict(self._collection.docs[self.id])
-            merged.update(data)
-            self._collection.docs[self.id] = merged
+            self._collection.docs[self.id] = _apply_updates(self._collection.docs[self.id], data)
         else:
-            self._collection.docs[self.id] = dict(data)
+            self._collection.docs[self.id] = _apply_updates({}, data)
 
-    def update(self, data: dict[str, Any]) -> None:
-        merged = dict(self._collection.docs.get(self.id) or {})
-        merged.update(data)
-        self._collection.docs[self.id] = merged
+    def update(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        self._collection.set_calls += 1
+        self._collection.docs[self.id] = _apply_updates(self._collection.docs.get(self.id) or {}, data)
 
-    def delete(self) -> None:
+    def delete(self, **_kwargs: Any) -> None:
+        self._collection.delete_calls += 1
         self._collection.docs.pop(self.id, None)
 
 
@@ -119,6 +139,9 @@ class _FakeCollection:
         self.docs: dict[str, dict[str, Any]] = docs if docs is not None else {}
         self.stream_calls = 0
         self.get_calls = 0
+        self.set_calls = 0
+        self.delete_calls = 0
+        self.count_calls = 0
 
     def document(self, doc_id: str) -> _FakeDocRef:
         return _FakeDocRef(self, doc_id)
@@ -126,7 +149,7 @@ class _FakeCollection:
     def select(self, _fields: list[str]) -> _FakeCollection:
         return self
 
-    def stream(self) -> list[_FakeSnap]:
+    def stream(self, **_kwargs: Any) -> list[_FakeSnap]:
         self.stream_calls += 1
         return [_FakeSnap(k, v) for k, v in self.docs.items()]
 
@@ -180,6 +203,7 @@ def test_stats_and_ingest_state_use_meta_docs_across_cold_starts() -> None:
                                 "rowNumber": 1,
                                 "rawName": "ALEX MORGAN",
                                 "normalizedName": "ALEX MORGAN",
+                                "rawIdentifier": "AB123456",
                                 "maskedIdentifier": "AB12**56",
                             }
                         ],
@@ -194,6 +218,7 @@ def test_stats_and_ingest_state_use_meta_docs_across_cold_starts() -> None:
     assert stats1["posts_count"] == 1
     assert stats1["entries_count"] == 1
     assert client1.collection("posts").stream_calls == 1
+    assert "search_index" in store["meta"]
 
     # Second call within TTL hits in-memory stats cache (0 extra reads)
     meta_gets_before = client1.collection("meta").get_calls
@@ -202,13 +227,21 @@ def test_stats_and_ingest_state_use_meta_docs_across_cold_starts() -> None:
     assert client1.collection("posts").stream_calls == 1
     assert client1.collection("meta").get_calls == meta_gets_before
 
-    # Fresh instance (simulates Cloud Run cold start): reads meta docs, 0 posts.stream() calls
+    # Fresh instance (simulates Cloud Run cold start): reads ONLY meta/stats (0 posts stream, 0 counts!)
     db2, client2 = _make_db(store)
     cold_stats = db2.get_stats()
     assert cold_stats["posts_count"] == 1
     assert cold_stats["entries_count"] == 1
     assert client2.collection("posts").stream_calls == 0
+    assert client2.collection("subscriptions").count_calls == 0
     assert client2.collection("meta").get_calls == 1
+
+    # Cold-start search reads ONLY meta/search_index (0 posts stream!) and never exposes raw_identifier
+    results = db2.search_entries(query="ALEX")
+    assert len(results) == 1
+    assert results[0]["masked_identifier"] == "AB12**56"
+    assert "raw_identifier" not in results[0]
+    assert client2.collection("posts").stream_calls == 0
 
     state = db2.get_ingest_state()
     assert state["processed_post_ids"] == [101]
@@ -216,11 +249,11 @@ def test_stats_and_ingest_state_use_meta_docs_across_cold_starts() -> None:
     assert client2.collection("posts").stream_calls == 0
 
 
-def test_save_post_bundle_and_finish_scan_update_meta_without_rescan() -> None:
+def test_save_post_bundle_updates_search_index_on_warm_and_cold_instances() -> None:
     store: dict[str, dict[str, dict[str, Any]]] = {}
     db, client = _make_db(store)
 
-    # Prime empty cache
+    # Prime empty cache & meta docs
     assert db.get_ingest_state()["posts_count"] == 0
     assert client.collection("posts").stream_calls == 1
 
@@ -250,7 +283,6 @@ def test_save_post_bundle_and_finish_scan_update_meta_without_rescan() -> None:
     )
     assert client.collection("posts").stream_calls == 1
     assert db.search_entries(query="JANE")[0]["masked_identifier"] == "CD34**78"
-    assert client.collection("posts").stream_calls == 1
 
     run_id = db.start_scan_run()
     db.finish_scan_run(
@@ -262,17 +294,98 @@ def test_save_post_bundle_and_finish_scan_update_meta_without_rescan() -> None:
         matches_found=0,
     )
 
-    # Fresh instance sees both the new post count and last_scan from meta/stats
-    db_fresh, client_fresh = _make_db(store)
-    stats = db_fresh.get_stats()
-    assert stats["posts_count"] == 1
-    assert stats["entries_count"] == 1
+    # Cold instance ingests another post directly -> updates meta/search_index incrementally with 0 posts.stream()
+    db_cold, client_cold = _make_db(store)
+    db_cold.save_post_bundle(
+        {
+            "post_id": 203,
+            "source_name": "sample",
+            "source_url": "https://example.com/203",
+            "status": "processed",
+        },
+        [
+            {
+                "image_index": 0,
+                "image_url": "https://example.com/203.jpg",
+                "image_sha256": "sha3",
+                "doc_type": "dated_id_table",
+                "entries": [
+                    {
+                        "row_number": 1,
+                        "raw_name": "TAYLOR KIM",
+                        "normalized_name": "TAYLOR KIM",
+                        "masked_identifier": "EF56**90",
+                    }
+                ],
+            }
+        ],
+    )
+    assert client_cold.collection("posts").stream_calls == 0
+
+    # Another cold instance reads both posts purely from meta/search_index & meta/stats
+    db_verify, client_verify = _make_db(store)
+    stats = db_verify.get_stats()
+    assert stats["posts_count"] == 2
+    assert stats["entries_count"] == 2
     assert stats["last_scan"] is not None
     assert stats["last_scan"]["id"] == run_id
-    assert client_fresh.collection("posts").stream_calls == 0
+    assert len(db_verify.search_entries(query="JANE")) == 1
+    assert len(db_verify.search_entries(query="TAYLOR")) == 1
+    assert client_verify.collection("posts").stream_calls == 0
 
 
-def test_stale_cache_fallback_on_resource_exhausted() -> None:
+def test_subscription_counters_stay_synced_in_meta_stats() -> None:
+    store: dict[str, dict[str, dict[str, Any]]] = {}
+    db, _ = _make_db(store)
+
+    # Prime meta/stats
+    initial = db.get_stats()
+    assert initial["active_subscriptions"] == 0
+    assert initial["matched_subscriptions"] == 0
+
+    sub1 = db.create_subscription("ALEX MORGAN", "ALEX MORGAN", None)
+    sub2 = db.create_subscription("JANE DOE", "JANE DOE", None)
+    db.mark_subscription_matched(sub1["id"])
+
+    db_fresh, client_fresh = _make_db(store)
+    stats = db_fresh.get_stats()
+    assert stats["active_subscriptions"] == 1
+    assert stats["matched_subscriptions"] == 1
+    assert client_fresh.collection("subscriptions").count_calls == 0
+
+    db_fresh.unsubscribe_by_token(sub2["unsubscribe_token"])
+    stats_after = db_fresh.get_stats()
+    assert stats_after["active_subscriptions"] == 0
+    assert stats_after["matched_subscriptions"] == 1
+
+
+def test_bot_sessions_cache_skips_redundant_reads_and_deletes() -> None:
+    store: dict[str, dict[str, dict[str, Any]]] = {}
+    db, client = _make_db(store)
+    sessions_col = client.collection("bot_sessions")
+
+    assert db.get_bot_session("123") is None
+    assert sessions_col.get_calls == 1
+
+    # Repeated read hits cache (0 extra gets)
+    assert db.get_bot_session("123") is None
+    assert sessions_col.get_calls == 1
+
+    # Clearing an already-None cached session skips Firestore delete
+    db.clear_bot_session("123")
+    assert sessions_col.delete_calls == 0
+
+    # Setting caches immediately and clearing once deletes once
+    db.set_bot_session("123", "awaiting_search")
+    assert db.get_bot_session("123") is not None
+    assert sessions_col.get_calls == 1
+    db.clear_bot_session("123")
+    assert sessions_col.delete_calls == 1
+    db.clear_bot_session("123")
+    assert sessions_col.delete_calls == 1
+
+
+def test_stale_cache_fallback_on_quota_and_retry_error() -> None:
     store: dict[str, dict[str, dict[str, Any]]] = {}
     db, client = _make_db(store)
     db.save_post_bundle(
@@ -287,20 +400,23 @@ def test_stale_cache_fallback_on_resource_exhausted() -> None:
             }
         ],
     )
-    # Prime stats cache and populate posts cache
     assert db.get_stats()["posts_count"] == 1
     assert len(db.list_entries()) == 1
 
-    # Expire TTLs and simulate ResourceExhausted from Firestore
+    # Expire TTLs and simulate both ResourceExhausted and quota RetryError
     db._posts_cache_ts = -999999.0
+    db._entries_cache_ts = -999999.0
     db._stats_cache_ts = -999999.0
 
-    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+    def _boom_re(*_args: Any, **_kwargs: Any) -> Any:
         raise ResourceExhausted("quota exceeded")
 
+    def _boom_retry(*_args: Any, **_kwargs: Any) -> Any:
+        raise RetryError("Timeout of 60.0s exceeded, last exception: 429 Quota limit exceeded")
+
     with (
-        patch.object(client.collection("posts"), "stream", side_effect=_boom),
-        patch.object(client.collection("meta"), "document", side_effect=_boom),
+        patch.object(client.collection("posts"), "stream", side_effect=_boom_re),
+        patch.object(client.collection("meta"), "document", side_effect=_boom_retry),
     ):
         assert db.get_stats()["posts_count"] == 1
         assert db.search_entries(query="SAM")[0]["raw_name"] == "SAM LEE"

@@ -9,12 +9,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from app.bot import handle_bot_update_rich, send_bot_dm
+from app.bot import handle_bot_update_rich, main_menu_markup, send_bot_dm
 from app.config import Settings, get_settings
 from app.matcher import normalize_identifier, normalize_name
 from app.pipeline import ingest_posts, match_and_notify_for_entries, run_scan
@@ -160,6 +160,17 @@ def _enforce_rate_limit(
         )
 
 
+def _is_quota_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name == "ResourceExhausted":
+        return True
+    if name == "RetryError":
+        msg = str(exc)
+        low = msg.lower()
+        return "quota" in low or "429" in msg or "ResourceExhausted" in msg
+    return False
+
+
 def _enforce_max_body(request: Request, max_bytes: int) -> None:
     raw_len = request.headers.get("content-length")
     if not raw_len:
@@ -204,7 +215,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         try:
             response = await call_next(request)
         except Exception as exc:
-            if type(exc).__name__ == "ResourceExhausted":
+            if _is_quota_error(exc):
                 response = JSONResponse(
                     status_code=503,
                     content={
@@ -240,10 +251,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/health")
     async def health(
+        response: Response,
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         stats = db_.get_stats()
+        response.headers["Cache-Control"] = "public, max-age=60"
         return {
             "status": "ok",
             "app_name": cfg_.app_name,
@@ -415,13 +428,37 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         _require_webhook_auth(cfg_, request)
 
         payload = await request.json()
-        res = await handle_bot_update_rich(cfg_, db_, payload)
+        try:
+            res = await handle_bot_update_rich(cfg_, db_, payload)
+        except Exception as exc:
+            if not _is_quota_error(exc):
+                raise
+            logger.warning("Bot webhook hit database quota limit; sending busy notice")
+            message = payload.get("message") or payload.get("edited_message") or {}
+            chat_id_raw = (message.get("chat") or {}).get("id")
+            if chat_id_raw is None:
+                return {"ok": True, "reply": None}
+            busy_text = (
+                "လက်ရှိ ဝန်ဆောင်မှု ယာယီ မအားလပ်သေးပါ။ ခဏနေပြီး ပြန်လည် စမ်းကြည့်ပေးပါ။ 🙏"
+                if cfg_.app_locale == "my"
+                else "Service is temporarily busy right now. Please try again shortly."
+            )
+            chat_target: int | str = int(chat_id_raw) if str(chat_id_raw).lstrip("-").isdigit() else str(chat_id_raw)
+            return {
+                "ok": True,
+                "reply": busy_text,
+                "method": "sendMessage",
+                "chat_id": chat_target,
+                "text": busy_text,
+                "disable_web_page_preview": True,
+                "reply_markup": main_menu_markup(cfg_.app_locale),
+            }
         if res is None:
             return {"ok": True, "reply": None}
         if cfg_.bot_token:
             await send_bot_dm(cfg_, res.chat_id, res.text, reply_markup=res.reply_markup)
             return {"ok": True, "reply": res.text}
-        chat_target: int | str = int(res.chat_id) if str(res.chat_id).lstrip("-").isdigit() else res.chat_id
+        chat_target = int(res.chat_id) if str(res.chat_id).lstrip("-").isdigit() else res.chat_id
         body: dict[str, Any] = {
             "ok": True,
             "reply": res.text,

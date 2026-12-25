@@ -1,16 +1,26 @@
 """Server-side Google Cloud Firestore storage backend matching Database's interface.
 
-Entries are embedded inside each ``posts/{postId}`` document (schemaVersion=2) so a
-full post ingest takes 1 write and a cold search load reads only ~100 post documents.
+Designed for Firestore free-tier daily read limits:
+- Entries are embedded inside ``posts/{postId}`` (schemaVersion=2) for 1-write ingests.
+- A zlib-compressed positional index is mirrored in ``meta/search_index`` so cold-start
+  searches read 1 document instead of scanning every post document.
+- ``meta/stats`` (including subscription counters and lastScan) and ``meta/ingest_state``
+  keep cold-start ``/api/health`` and ``/api/ingest/state`` at 1 document read each.
+- ``bot_sessions`` are cached in memory and skip redundant deletes.
+- All calls use a fast-fail retry policy so ``429 ResourceExhausted`` never hangs for 60s.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import time
+import zlib
 from typing import Any
 
+from google.api_core import exceptions as gexc
+from google.api_core.retry import Retry, if_exception_type
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -19,6 +29,16 @@ from app.utils import generate_bot_link_token, matches_search_query, utc_now_iso
 logger = logging.getLogger(__name__)
 
 _COMPLETED_STATUSES = ("processed", "skipped_docs_only", "no_media")
+_SEARCH_INDEX_VERSION = 1
+_SEARCH_INDEX_MAX_BYTES = 900_000  # Safety margin under Firestore's 1 MiB document limit
+_BOT_SESSION_CACHE_MAX = 2000
+
+_FAST_RETRY = Retry(
+    predicate=if_exception_type(gexc.ServiceUnavailable, gexc.DeadlineExceeded),
+    initial=0.3,
+    maximum=2.0,
+    deadline=8.0,
+)
 
 _POST_SUMMARY_FIELDS = [
     "postId",
@@ -37,8 +57,75 @@ _POST_SUMMARY_FIELDS = [
 ]
 
 
-def _is_resource_exhausted(exc: BaseException) -> bool:
-    return type(exc).__name__ == "ResourceExhausted"
+def is_quota_error(exc: BaseException) -> bool:
+    """Return True when Firestore rejected the request due to quota exhaustion."""
+    name = type(exc).__name__
+    if name == "ResourceExhausted":
+        return True
+    if name == "RetryError":
+        msg = str(exc)
+        low = msg.lower()
+        return "quota" in low or "429" in msg or "ResourceExhausted" in msg
+    return False
+
+
+def _sort_entries(entries: list[dict[str, Any]]) -> None:
+    entries.sort(
+        key=lambda r: (
+            -int(r["post_id"]),
+            int(r.get("image_index", 0)),
+            r["row_number"] if r.get("row_number") is not None else 9999,
+        )
+    )
+
+
+def _encode_search_index(entries: list[dict[str, Any]]) -> bytes:
+    """Pack searchable entries (no raw_identifier/image_url/sha) as zlib-compressed JSON."""
+    rows = [
+        [
+            e["id"],
+            int(e["post_id"]),
+            int(e.get("image_index", 0)),
+            e.get("row_number"),
+            e.get("raw_name", ""),
+            e.get("normalized_name", ""),
+            e.get("masked_identifier"),
+            e.get("from_category"),
+            e.get("to_category"),
+            e.get("list_date"),
+            e.get("list_type"),
+            e.get("source_url", ""),
+            e.get("source_name", ""),
+            e.get("posted_at"),
+        ]
+        for e in entries
+    ]
+    raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return zlib.compress(raw, level=9)
+
+
+def _decode_search_index(blob: bytes) -> list[dict[str, Any]]:
+    """Unpack zlib-compressed positional rows back into entry dicts."""
+    rows = json.loads(zlib.decompress(blob).decode("utf-8"))
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append({
+            "id": row[0],
+            "post_id": int(row[1]),
+            "image_index": int(row[2]),
+            "row_number": row[3],
+            "raw_name": row[4],
+            "normalized_name": row[5],
+            "masked_identifier": row[6],
+            "from_category": row[7],
+            "to_category": row[8],
+            "list_date": row[9],
+            "list_type": row[10],
+            "source_url": row[11],
+            "source_name": row[12],
+            "posted_at": row[13],
+        })
+    return out
 
 
 class FirestoreDatabase:
@@ -55,25 +142,28 @@ class FirestoreDatabase:
         self._posts_cache: dict[int, dict[str, Any]] | None = None
         self._posts_cache_ts: float = 0.0
         self._entries_cache: list[dict[str, Any]] | None = None
+        self._entries_cache_ts: float = 0.0
         self._cache_ttl_sec: float = 21600.0  # 6 hours
 
         self._stats_cache: dict[str, Any] | None = None
         self._stats_cache_ts: float = 0.0
-        self._stats_ttl_sec: float = 300.0  # 5 minutes
+        self._stats_ttl_sec: float = 900.0  # 15 minutes
 
+        self._bot_sessions_cache: dict[str, dict[str, Any] | None] = {}
         self._active_run_starts: dict[str, str] = {}
 
     def _invalidate_cache(self) -> None:
         self._posts_cache = None
         self._posts_cache_ts = 0.0
         self._entries_cache = None
+        self._entries_cache_ts = 0.0
         self._stats_cache = None
         self._stats_cache_ts = 0.0
 
     def _delete_meta_docs(self) -> None:
-        for doc_name in ("ingest_state", "stats"):
+        for doc_name in ("ingest_state", "stats", "search_index"):
             try:
-                self.meta.document(doc_name).delete()
+                self.meta.document(doc_name).delete(retry=_FAST_RETRY, timeout=10.0)
             except Exception as exc:
                 logger.warning("Could not delete meta/%s: %s", doc_name, exc)
 
@@ -143,14 +233,9 @@ class FirestoreDatabase:
         all_entries: list[dict[str, Any]] = []
         for pid, data in posts_map.items():
             all_entries.extend(self._flatten_post_entries(str(pid), data))
-        all_entries.sort(
-            key=lambda r: (
-                -r["post_id"],
-                r["image_index"],
-                r["row_number"] if r["row_number"] is not None else 9999,
-            )
-        )
+        _sort_entries(all_entries)
         self._entries_cache = all_entries
+        self._entries_cache_ts = time.monotonic()
         return all_entries
 
     def _ensure_posts_loaded(self) -> dict[int, dict[str, Any]]:
@@ -160,12 +245,12 @@ class FirestoreDatabase:
 
         posts_map: dict[int, dict[str, Any]] = {}
         try:
-            for snap in self.posts.stream():
+            for snap in self.posts.stream(retry=_FAST_RETRY, timeout=15.0):
                 data = snap.to_dict() or {}
                 pid = int(data.get("postId", snap.id))
                 posts_map[pid] = data
         except Exception as exc:
-            if _is_resource_exhausted(exc) and self._posts_cache is not None:
+            if is_quota_error(exc) and self._posts_cache is not None:
                 logger.warning("Firestore quota exceeded; serving stale posts/entries cache")
                 return self._posts_cache
             raise
@@ -198,6 +283,40 @@ class FirestoreDatabase:
             "entries_count": entries_count,
         }
 
+    def _write_search_index(self, entries: list[dict[str, Any]]) -> None:
+        try:
+            blob = _encode_search_index(entries)
+            if len(blob) > _SEARCH_INDEX_MAX_BYTES:
+                logger.warning(
+                    "Compressed search_index (%d bytes) exceeds limit (%d); removing",
+                    len(blob),
+                    _SEARCH_INDEX_MAX_BYTES,
+                )
+                self.meta.document("search_index").delete(retry=_FAST_RETRY, timeout=10.0)
+                return
+            self.meta.document("search_index").set(
+                {
+                    "version": _SEARCH_INDEX_VERSION,
+                    "entryCount": len(entries),
+                    "blob": blob,
+                    "updatedAt": utc_now_iso(),
+                },
+                retry=_FAST_RETRY,
+                timeout=10.0,
+            )
+        except Exception as exc:
+            logger.warning("Could not write meta/search_index: %s", exc)
+
+    def _read_search_index(self) -> list[dict[str, Any]] | None:
+        snap = self.meta.document("search_index").get(retry=_FAST_RETRY, timeout=10.0)
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        blob = data.get("blob")
+        if data.get("version") != _SEARCH_INDEX_VERSION or not isinstance(blob, (bytes, bytearray)):
+            return None
+        return _decode_search_index(bytes(blob))
+
     def _sync_meta_from_posts_cache(self, last_scan: dict[str, Any] | None = None) -> None:
         if self._posts_cache is None:
             return
@@ -211,7 +330,9 @@ class FirestoreDatabase:
                     "postsCount": state["posts_count"],
                     "entriesCount": state["entries_count"],
                     "updatedAt": now,
-                }
+                },
+                retry=_FAST_RETRY,
+                timeout=10.0,
             )
         except Exception as exc:
             logger.warning("Could not sync meta/ingest_state: %s", exc)
@@ -224,13 +345,34 @@ class FirestoreDatabase:
         if last_scan is not None:
             stats_doc["lastScan"] = last_scan
         try:
-            self.meta.document("stats").set(stats_doc, merge=True)
+            self.meta.document("stats").set(stats_doc, merge=True, retry=_FAST_RETRY, timeout=10.0)
         except Exception as exc:
             logger.warning("Could not sync meta/stats: %s", exc)
 
     def _load_all_entries(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._entries_cache is not None and (now - self._entries_cache_ts) < self._cache_ttl_sec:
+            return self._entries_cache
+
+        try:
+            indexed = self._read_search_index()
+            if indexed is not None:
+                self._entries_cache = indexed
+                self._entries_cache_ts = now
+                return indexed
+        except Exception as exc:
+            if is_quota_error(exc):
+                if self._entries_cache is not None:
+                    logger.warning("Firestore quota exceeded; serving stale entries cache")
+                    return self._entries_cache
+                raise
+            logger.warning("Failed reading meta/search_index; falling back to posts stream: %s", exc)
+
         self._ensure_posts_loaded()
-        return self._entries_cache or []
+        entries = self._entries_cache or []
+        self._sync_meta_from_posts_cache()
+        self._write_search_index(entries)
+        return entries
 
     def get_processed_post_ids(self) -> set[int]:
         return set(self.get_ingest_state()["processed_post_ids"])
@@ -244,7 +386,7 @@ class FirestoreDatabase:
             return self._compute_ingest_state_from_posts(self._posts_cache)
 
         try:
-            snap = self.meta.document("ingest_state").get()
+            snap = self.meta.document("ingest_state").get(retry=_FAST_RETRY, timeout=10.0)
             if snap.exists:
                 data = snap.to_dict() or {}
                 if "processedPostIds" in data:
@@ -259,7 +401,7 @@ class FirestoreDatabase:
                         "entries_count": int(data.get("entriesCount", 0)),
                     }
         except Exception as exc:
-            if _is_resource_exhausted(exc):
+            if is_quota_error(exc):
                 if self._posts_cache is not None:
                     logger.warning("Firestore quota exceeded; serving stale ingest_state from cache")
                     return self._compute_ingest_state_from_posts(self._posts_cache)
@@ -268,6 +410,7 @@ class FirestoreDatabase:
 
         posts_map = self._ensure_posts_loaded()
         self._sync_meta_from_posts_cache()
+        self._write_search_index(self._entries_cache or [])
         return self._compute_ingest_state_from_posts(posts_map)
 
     def upsert_post(
@@ -297,6 +440,8 @@ class FirestoreDatabase:
                 "scrapedAt": utc_now_iso(),
             },
             merge=True,
+            retry=_FAST_RETRY,
+            timeout=10.0,
         )
         self._invalidate_cache()
         self._delete_meta_docs()
@@ -368,17 +513,42 @@ class FirestoreDatabase:
             "docTypes": sorted(doc_types_set),
             "listDates": sorted(list_dates_set),
         }
-        self.posts.document(str(post_id)).set(doc_data)
+        self.posts.document(str(post_id)).set(doc_data, retry=_FAST_RETRY, timeout=10.0)
+        new_entries = self._flatten_post_entries(str(post_id), doc_data)
+
         if self._posts_cache is not None:
             self._posts_cache[post_id] = doc_data
             self._posts_cache_ts = time.monotonic()
-            self._rebuild_entries_cache(self._posts_cache)
+            rebuilt = self._rebuild_entries_cache(self._posts_cache)
             self._sync_meta_from_posts_cache()
+            self._write_search_index(rebuilt)
         else:
+            self._update_search_index_incrementally(post_id, new_entries)
             self._update_meta_incrementally(post_id, status, sorted(image_hashes), total_entries, now)
+
         self._stats_cache = None
         self._stats_cache_ts = 0.0
-        return self._flatten_post_entries(str(post_id), doc_data)
+        return new_entries
+
+    def _update_search_index_incrementally(
+        self,
+        post_id: int,
+        new_entries: list[dict[str, Any]],
+    ) -> None:
+        try:
+            base_entries = self._entries_cache
+            if base_entries is None:
+                base_entries = self._read_search_index()
+            if base_entries is None:
+                return
+            merged = [e for e in base_entries if int(e["post_id"]) != post_id]
+            merged.extend(new_entries)
+            _sort_entries(merged)
+            self._entries_cache = merged
+            self._entries_cache_ts = time.monotonic()
+            self._write_search_index(merged)
+        except Exception as exc:
+            logger.warning("Could not incrementally update meta/search_index: %s", exc)
 
     def _update_meta_incrementally(
         self,
@@ -389,7 +559,7 @@ class FirestoreDatabase:
         now: str,
     ) -> None:
         try:
-            snap = self.meta.document("ingest_state").get()
+            snap = self.meta.document("ingest_state").get(retry=_FAST_RETRY, timeout=10.0)
             if not snap.exists:
                 return
             data = snap.to_dict() or {}
@@ -404,7 +574,6 @@ class FirestoreDatabase:
             posts_count = int(data.get("postsCount", len(processed_ids))) + (
                 1 if (is_new and status in _COMPLETED_STATUSES) else 0
             )
-            # Entry count delta is exact only for new posts; otherwise clear meta/stats so it resyncs cleanly.
             entries_count = int(data.get("entriesCount", 0)) + (entry_count if is_new else 0)
             self.meta.document("ingest_state").set(
                 {
@@ -413,7 +582,9 @@ class FirestoreDatabase:
                     "postsCount": posts_count,
                     "entriesCount": entries_count,
                     "updatedAt": now,
-                }
+                },
+                retry=_FAST_RETRY,
+                timeout=10.0,
             )
             if is_new:
                 self.meta.document("stats").set(
@@ -423,9 +594,11 @@ class FirestoreDatabase:
                         "updatedAt": now,
                     },
                     merge=True,
+                    retry=_FAST_RETRY,
+                    timeout=10.0,
                 )
             else:
-                self.meta.document("stats").delete()
+                self.meta.document("stats").delete(retry=_FAST_RETRY, timeout=10.0)
         except Exception as exc:
             logger.warning("Could not incrementally update meta docs: %s", exc)
 
@@ -443,7 +616,7 @@ class FirestoreDatabase:
     ) -> list[dict[str, Any]]:
         now = utc_now_iso()
         post_ref = self.posts.document(str(post_id))
-        post_snap = post_ref.get()
+        post_snap = post_ref.get(retry=_FAST_RETRY, timeout=10.0)
         post_data = post_snap.to_dict() if post_snap.exists else {}
         source_url = post_data.get("sourceUrl", "")
 
@@ -486,7 +659,7 @@ class FirestoreDatabase:
             "docTypes": doc_types,
             "listDates": sorted(list_dates_set),
         }
-        post_ref.set(updated_fields, merge=True)
+        post_ref.set(updated_fields, merge=True, retry=_FAST_RETRY, timeout=10.0)
         self._invalidate_cache()
         self._delete_meta_docs()
 
@@ -540,7 +713,10 @@ class FirestoreDatabase:
             .order_by("postId", direction=firestore.Query.DESCENDING)
             .limit(limit)
         )
-        return [self._post_to_dict(doc.id, doc.to_dict() or {}) for doc in query.stream()]
+        return [
+            self._post_to_dict(doc.id, doc.to_dict() or {})
+            for doc in query.stream(retry=_FAST_RETRY, timeout=10.0)
+        ]
 
     def list_entries(self, limit: int = 50000) -> list[dict[str, Any]]:
         return self._load_all_entries()[:limit]
@@ -560,6 +736,21 @@ class FirestoreDatabase:
         return candidates[:limit]
 
     # ── Subscriptions & Notifications ───────────────────────────────────────
+
+    def _bump_subscription_counters(self, active_delta: int = 0, matched_delta: int = 0) -> None:
+        self._stats_cache = None
+        self._stats_cache_ts = 0.0
+        updates: dict[str, Any] = {}
+        if active_delta:
+            updates["activeSubscriptions"] = firestore.Increment(active_delta)
+        if matched_delta:
+            updates["matchedSubscriptions"] = firestore.Increment(matched_delta)
+        if not updates:
+            return
+        try:
+            self.meta.document("stats").set(updates, merge=True, retry=_FAST_RETRY, timeout=10.0)
+        except Exception as exc:
+            logger.warning("Could not bump meta/stats subscription counters: %s", exc)
 
     def create_subscription(
         self,
@@ -589,23 +780,30 @@ class FirestoreDatabase:
             "createdAt": now,
             "matchedAt": None,
         }
-        self.subscriptions.document(sub_id).set(data)
-        self._stats_cache = None
-        self._stats_cache_ts = 0.0
+        self.subscriptions.document(sub_id).set(data, retry=_FAST_RETRY, timeout=10.0)
+        self._bump_subscription_counters(active_delta=1)
         return self._sub_to_dict(sub_id, data)
 
     def link_bot_chat(self, link_token: str, chat_id: str) -> dict[str, Any] | None:
         code = (link_token or "").strip().upper()
         if not code:
             return None
-        matches = list(self.subscriptions.where(filter=FieldFilter("botLinkToken", "==", code)).limit(1).stream())
+        matches = list(
+            self.subscriptions.where(filter=FieldFilter("botLinkToken", "==", code))
+            .limit(1)
+            .stream(retry=_FAST_RETRY, timeout=10.0)
+        )
         if not matches:
             return None
         snap = matches[0]
         data = snap.to_dict() or {}
         if data.get("status") == "unsubscribed":
             return None
-        snap.reference.update({"botChatId": str(chat_id), "notifyChannel": "bot_dm"})
+        snap.reference.update(
+            {"botChatId": str(chat_id), "notifyChannel": "bot_dm"},
+            retry=_FAST_RETRY,
+            timeout=10.0,
+        )
         data["botChatId"] = str(chat_id)
         data["notifyChannel"] = "bot_dm"
         return self._sub_to_dict(snap.id, data)
@@ -614,69 +812,110 @@ class FirestoreDatabase:
         query = self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
         return [
             self._sub_to_dict(d.id, d.to_dict() or {})
-            for d in query.stream()
+            for d in query.stream(retry=_FAST_RETRY, timeout=10.0)
             if (d.to_dict() or {}).get("status") == "active"
         ]
 
     def unsubscribe_by_chat_id(self, chat_id: str) -> int:
         query = self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
         count = 0
-        for snap in query.stream():
+        for snap in query.stream(retry=_FAST_RETRY, timeout=10.0):
             if (snap.to_dict() or {}).get("status") != "active":
                 continue
-            snap.reference.update({"status": "unsubscribed"})
+            snap.reference.update({"status": "unsubscribed"}, retry=_FAST_RETRY, timeout=10.0)
             count += 1
         if count:
-            self._stats_cache = None
-            self._stats_cache_ts = 0.0
+            self._bump_subscription_counters(active_delta=-count)
         return count
 
+    def _cache_bot_session(self, key: str, value: dict[str, Any] | None) -> None:
+        if key not in self._bot_sessions_cache and len(self._bot_sessions_cache) >= _BOT_SESSION_CACHE_MAX:
+            oldest_key = next(iter(self._bot_sessions_cache))
+            self._bot_sessions_cache.pop(oldest_key, None)
+        self._bot_sessions_cache[key] = value
+
     def get_bot_session(self, chat_id: str) -> dict[str, Any] | None:
-        snap = self.bot_sessions.document(str(chat_id)).get()
+        key = str(chat_id)
+        if key in self._bot_sessions_cache:
+            return self._bot_sessions_cache[key]
+        snap = self.bot_sessions.document(key).get(retry=_FAST_RETRY, timeout=5.0)
         if not snap.exists:
+            self._cache_bot_session(key, None)
             return None
         data = snap.to_dict() or {}
-        return {
-            "chat_id": str(chat_id),
+        session = {
+            "chat_id": key,
             "state": data.get("state"),
             "pending_name": data.get("pendingName"),
             "updated_at": data.get("updatedAt"),
         }
+        self._cache_bot_session(key, session)
+        return session
 
     def set_bot_session(self, chat_id: str, state: str, pending_name: str | None = None) -> None:
-        self.bot_sessions.document(str(chat_id)).set(
-            {
-                "chatId": str(chat_id),
-                "state": state,
-                "pendingName": pending_name,
-                "updatedAt": utc_now_iso(),
-            }
-        )
+        key = str(chat_id)
+        now = utc_now_iso()
+        session = {
+            "chat_id": key,
+            "state": state,
+            "pending_name": pending_name,
+            "updated_at": now,
+        }
+        self._cache_bot_session(key, session)
+        try:
+            self.bot_sessions.document(key).set(
+                {
+                    "chatId": key,
+                    "state": state,
+                    "pendingName": pending_name,
+                    "updatedAt": now,
+                },
+                retry=_FAST_RETRY,
+                timeout=5.0,
+            )
+        except Exception as exc:
+            logger.warning("Could not persist bot_session for %s: %s", key, exc)
 
     def clear_bot_session(self, chat_id: str) -> None:
-        self.bot_sessions.document(str(chat_id)).delete()
+        key = str(chat_id)
+        if key in self._bot_sessions_cache and self._bot_sessions_cache[key] is None:
+            return
+        self._cache_bot_session(key, None)
+        try:
+            self.bot_sessions.document(key).delete(retry=_FAST_RETRY, timeout=5.0)
+        except Exception as exc:
+            logger.warning("Could not clear bot_session for %s: %s", key, exc)
 
     def list_active_subscriptions(self) -> list[dict[str, Any]]:
         query = self.subscriptions.where(filter=FieldFilter("status", "==", "active"))
-        return [self._sub_to_dict(d.id, d.to_dict() or {}) for d in query.stream()]
+        return [
+            self._sub_to_dict(d.id, d.to_dict() or {})
+            for d in query.stream(retry=_FAST_RETRY, timeout=10.0)
+        ]
 
     def mark_subscription_matched(self, subscription_id: int | str) -> None:
         self.subscriptions.document(str(subscription_id)).update(
-            {"status": "matched", "matchedAt": utc_now_iso()}
+            {"status": "matched", "matchedAt": utc_now_iso()},
+            retry=_FAST_RETRY,
+            timeout=10.0,
         )
-        self._stats_cache = None
-        self._stats_cache_ts = 0.0
+        self._bump_subscription_counters(active_delta=-1, matched_delta=1)
 
     def unsubscribe_by_token(self, token: str) -> dict[str, Any] | None:
-        matches = list(self.subscriptions.where(filter=FieldFilter("unsubscribeToken", "==", token)).limit(1).stream())
+        matches = list(
+            self.subscriptions.where(filter=FieldFilter("unsubscribeToken", "==", token))
+            .limit(1)
+            .stream(retry=_FAST_RETRY, timeout=10.0)
+        )
         if not matches:
             return None
         snap = matches[0]
-        snap.reference.update({"status": "unsubscribed"})
         data = snap.to_dict() or {}
+        was_active = data.get("status") == "active"
+        snap.reference.update({"status": "unsubscribed"}, retry=_FAST_RETRY, timeout=10.0)
         data["status"] = "unsubscribed"
-        self._stats_cache = None
-        self._stats_cache_ts = 0.0
+        if was_active:
+            self._bump_subscription_counters(active_delta=-1)
         return self._sub_to_dict(snap.id, data)
 
     def _notif_doc_id(self, subscription_id: int | str, post_id: int, entry_id: int | str) -> str:
@@ -684,7 +923,11 @@ class FirestoreDatabase:
         return f"{subscription_id}_{post_id}_{safe_entry}"
 
     def has_notification(self, subscription_id: int | str, post_id: int, entry_id: int | str) -> bool:
-        return self.notifications.document(self._notif_doc_id(subscription_id, post_id, entry_id)).get().exists
+        return (
+            self.notifications.document(self._notif_doc_id(subscription_id, post_id, entry_id))
+            .get(retry=_FAST_RETRY, timeout=10.0)
+            .exists
+        )
 
     def record_notification(
         self,
@@ -703,7 +946,9 @@ class FirestoreDatabase:
                 "status": status,
                 "errorMessage": error_message,
                 "sentAt": utc_now_iso(),
-            }
+            },
+            retry=_FAST_RETRY,
+            timeout=10.0,
         )
 
     # ── Scan Runs & Stats ───────────────────────────────────────────────────
@@ -723,7 +968,9 @@ class FirestoreDatabase:
                 "entriesExtracted": 0,
                 "matchesFound": 0,
                 "errorMessage": None,
-            }
+            },
+            retry=_FAST_RETRY,
+            timeout=10.0,
         )
         return run_id
 
@@ -751,6 +998,8 @@ class FirestoreDatabase:
                 "errorMessage": error_message,
             },
             merge=True,
+            retry=_FAST_RETRY,
+            timeout=10.0,
         )
         last_scan = {
             "id": run_key,
@@ -767,6 +1016,8 @@ class FirestoreDatabase:
             self.meta.document("stats").set(
                 {"lastScan": last_scan, "updatedAt": finished_at},
                 merge=True,
+                retry=_FAST_RETRY,
+                timeout=10.0,
             )
         except Exception as exc:
             logger.warning("Could not update meta/stats lastScan: %s", exc)
@@ -781,14 +1032,19 @@ class FirestoreDatabase:
         try:
             posts_count: int | None = None
             entries_count: int | None = None
+            active_subs: int | None = None
+            matched_subs: int | None = None
             last_scan: dict[str, Any] | None = None
 
-            meta_snap = self.meta.document("stats").get()
+            meta_snap = self.meta.document("stats").get(retry=_FAST_RETRY, timeout=10.0)
             if meta_snap.exists:
                 meta_data = meta_snap.to_dict() or {}
                 if "postsCount" in meta_data and "entriesCount" in meta_data:
                     posts_count = int(meta_data["postsCount"])
                     entries_count = int(meta_data["entriesCount"])
+                if "activeSubscriptions" in meta_data and "matchedSubscriptions" in meta_data:
+                    active_subs = int(meta_data["activeSubscriptions"])
+                    matched_subs = int(meta_data["matchedSubscriptions"])
                 if "lastScan" in meta_data and isinstance(meta_data["lastScan"], dict):
                     last_scan = meta_data["lastScan"]
 
@@ -801,7 +1057,7 @@ class FirestoreDatabase:
                     last_docs = list(
                         self.scan_runs.order_by("startedAt", direction=firestore.Query.DESCENDING)
                         .limit(1)
-                        .stream()
+                        .stream(retry=_FAST_RETRY, timeout=10.0)
                     )
                     if last_docs:
                         d = last_docs[0].to_dict() or {}
@@ -817,13 +1073,35 @@ class FirestoreDatabase:
                             "error_message": d.get("errorMessage"),
                         }
                 self._sync_meta_from_posts_cache(last_scan=last_scan)
+                self._write_search_index(self._entries_cache or [])
 
-            active_subs = int(
-                self.subscriptions.where(filter=FieldFilter("status", "==", "active")).count().get()[0][0].value
-            )
-            matched_subs = int(
-                self.subscriptions.where(filter=FieldFilter("status", "==", "matched")).count().get()[0][0].value
-            )
+            if active_subs is None or matched_subs is None:
+                active_subs = int(
+                    self.subscriptions.where(filter=FieldFilter("status", "==", "active"))
+                    .count()
+                    .get(retry=_FAST_RETRY, timeout=10.0)[0][0]
+                    .value
+                )
+                matched_subs = int(
+                    self.subscriptions.where(filter=FieldFilter("status", "==", "matched"))
+                    .count()
+                    .get(retry=_FAST_RETRY, timeout=10.0)[0][0]
+                    .value
+                )
+                try:
+                    self.meta.document("stats").set(
+                        {
+                            "activeSubscriptions": active_subs,
+                            "matchedSubscriptions": matched_subs,
+                            "updatedAt": utc_now_iso(),
+                        },
+                        merge=True,
+                        retry=_FAST_RETRY,
+                        timeout=10.0,
+                    )
+                except Exception as exc:
+                    logger.warning("Could not persist subscription counts to meta/stats: %s", exc)
+
             result = {
                 "posts_count": posts_count,
                 "entries_count": entries_count,
@@ -835,7 +1113,7 @@ class FirestoreDatabase:
             self._stats_cache_ts = now
             return dict(result)
         except Exception as exc:
-            if _is_resource_exhausted(exc) and self._stats_cache is not None:
+            if is_quota_error(exc) and self._stats_cache is not None:
                 logger.warning("Firestore quota exceeded; serving stale stats cache")
                 return dict(self._stats_cache)
             raise

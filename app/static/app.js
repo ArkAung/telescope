@@ -15,6 +15,7 @@
       searchIdle: "Type at least 2 letters to check all indexed lists.",
       searching: "Searching…",
       searchFailed: "Search failed. Please try again.",
+      busyError: "Service is temporarily busy. Please try again in a few minutes.",
       foundTitle: "Good news — your name is on the list!",
       foundSub: (n) => `${n} matching entr${n === 1 ? "y" : "ies"} found.`,
       metaDate: "List Date",
@@ -86,6 +87,7 @@
       searchIdle: "စာလုံး ၂ လုံးအထက် ရိုက်ထည့်ပြီး ချက်ချင်း ရှာဖွေနိုင်ပါတယ်။",
       searching: "ရှာဖွေနေပါသည်…",
       searchFailed: "ရှာဖွေလို့ မရသေးပါ။ ခဏနေပြီး ထပ်စမ်းကြည့်ပေးပါ။",
+      busyError: "လက်ရှိ ဝန်ဆောင်မှု ယာယီ မအားလပ်သေးပါ။ ခဏနေပြီး ထပ်စမ်းကြည့်ပေးပါ။",
       foundTitle: "သင့်အမည် တွေ့ရှိပါပြီ!",
       foundSub: (n) => `စာရင်းထဲမှာ ${n} ခု တွေ့ရှိပါတယ်။`,
       metaDate: "စာရင်းရက်စွဲ",
@@ -450,6 +452,10 @@
     });
   }
 
+  const searchCache = new Map();
+  const SEARCH_CACHE_MAX = 50;
+  const SEARCH_CACHE_TTL_MS = 300000;
+
   async function runSearch(e) {
     if (e) e.preventDefault();
     const d = t();
@@ -469,14 +475,34 @@
     if (q) params.set("q", q);
     if (identifier) params.set("identifier", identifier);
     params.set("limit", "25");
+    const cacheKey = params.toString().toLowerCase();
+
+    const cached = searchCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL_MS) {
+      lastSearchPayload = { data: cached.data, query: q };
+      renderSearchResults(cached.data, q);
+      return;
+    }
 
     meta.textContent = d.searching;
     try {
       const res = await fetch(`/api/search?${params.toString()}`);
+      if (!res.ok) {
+        lastSearchPayload = null;
+        container.innerHTML = "";
+        meta.textContent = res.status === 503 || res.status === 429 ? d.busyError : d.searchFailed;
+        return;
+      }
       const data = await res.json();
+      if (searchCache.size >= SEARCH_CACHE_MAX) {
+        searchCache.delete(searchCache.keys().next().value);
+      }
+      searchCache.set(cacheKey, { data, ts: Date.now() });
       lastSearchPayload = { data, query: q };
       renderSearchResults(data, q);
     } catch {
+      lastSearchPayload = null;
+      container.innerHTML = "";
       meta.textContent = d.searchFailed;
     }
   }
@@ -670,7 +696,7 @@
       if (q.length >= 2 || id.length >= 4) {
         runSearch();
       }
-    }, 250);
+    }, 400);
   }
   document.getElementById("searchName").addEventListener("input", handleLiveSearch);
   document.getElementById("searchIdentifier").addEventListener("input", handleLiveSearch);
@@ -716,7 +742,12 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        const msg = typeof data.detail === "string" ? data.detail : d.errGeneric;
+        const msg =
+          res.status === 503 || res.status === 429
+            ? d.busyError
+            : typeof data.detail === "string"
+              ? data.detail
+              : d.errGeneric;
         box.className = "result-panel";
         box.innerHTML = `<div class="error-box">${esc(msg)}</div>`;
         return;
@@ -725,7 +756,6 @@
       lastSubscribeData = data;
       renderSubscribeSuccess(data);
       box.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      await loadHealth();
     } catch {
       box.className = "result-panel";
       box.innerHTML = `<div class="error-box">${esc(d.errNetwork)}</div>`;

@@ -494,6 +494,9 @@ def test_resource_exhausted_returns_503_with_security_headers(tmp_path: Path) ->
         pass
 
     client, db = _make_client(tmp_path)
+    ok_health = client.get("/api/health")
+    assert ok_health.status_code == 200
+    assert ok_health.headers.get("cache-control") == "public, max-age=60"
 
     def _boom() -> dict[str, object]:
         raise ResourceExhausted("daily read quota exceeded")
@@ -505,5 +508,37 @@ def test_resource_exhausted_returns_503_with_security_headers(tmp_path: Path) ->
     assert res.headers.get("x-content-type-options") == "nosniff"
     assert res.headers.get("x-frame-options") == "DENY"
     assert "quota" in res.json()["detail"].lower()
+
+
+def test_quota_retry_error_returns_503_and_bot_webhook_busy_reply(tmp_path: Path) -> None:
+    class RetryError(Exception):
+        pass
+
+    client, db = _make_client(tmp_path, bot_webhook_secret="wh-secret")
+
+    def _boom_health() -> dict[str, object]:
+        raise RetryError("Timeout of 60.0s exceeded, last exception: 429 Quota limit exceeded")
+
+    db.get_stats = _boom_health  # type: ignore[method-assign]
+    res_health = client.get("/api/health")
+    assert res_health.status_code == 503
+    assert res_health.headers.get("retry-after") == "300"
+
+    def _boom_session(_chat_id: str) -> dict[str, object] | None:
+        raise RetryError("Timeout of 60.0s exceeded, last exception: 429 Quota limit exceeded")
+
+    db.clear_bot_session = _boom_session  # type: ignore[method-assign]
+    res_bot = client.post(
+        "/api/bot/webhook",
+        headers={"X-Bot-Webhook-Secret": "wh-secret"},
+        json={"message": {"chat": {"id": 9009}, "text": "/start"}},
+    )
+    assert res_bot.status_code == 200
+    body = res_bot.json()
+    assert body["ok"] is True
+    assert body["method"] == "sendMessage"
+    assert body["chat_id"] == 9009
+    assert "temporarily busy" in body["text"].lower()
+    assert "reply_markup" in body
 
 
