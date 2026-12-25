@@ -17,9 +17,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.bot import send_bot_dm
 from app.config import get_settings
 from app.db import Database
-from app.ocr import compute_image_sha256, extract_entries_from_image, extract_with_rapidocr
+from app.ocr import (
+    ExtractedEntry,
+    OcrPageResult,
+    compute_image_sha256,
+    extract_entries_from_image,
+    extract_with_gemini,
+    extract_with_rapidocr,
+    should_use_gemini_fallback,
+)
 from app.pipeline import run_scan
 from app.scraper import download_image, fetch_recent_posts
+
+_MEDIA_DOC_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".pdf")
+
+
+def find_media_document_titles(doc_titles: list[str]) -> list[str]:
+    """Return document attachment filenames that look like images or PDFs."""
+    return [t for t in doc_titles if str(t).strip().lower().endswith(_MEDIA_DOC_EXTS)]
 
 
 def _ocr_image_bytes_rapidocr(image_bytes: bytes) -> dict[str, Any]:
@@ -108,6 +123,9 @@ async def _scan_and_ingest(
     provider = provider_override or settings.effective_ocr_provider
     if provider == "gemini" and not settings.gemini_api_key:
         raise SystemExit("GEMINI_API_KEY is required when using --provider gemini.")
+    if provider == "hybrid" and not settings.gemini_api_key:
+        print("Note: GEMINI_API_KEY is not set; running hybrid mode as rapidocr only.", flush=True)
+        provider = "rapidocr"
 
     headers = {"Content-Type": "application/json"}
     if admin_key:
@@ -153,6 +171,8 @@ async def _scan_and_ingest(
                 "matches_found": 0,
                 "dms_sent": 0,
                 "dms_failed": 0,
+                "gemini_fallback_calls": 0,
+                "doc_alerts_sent": 0,
                 "errors": 0,
             }
 
@@ -166,11 +186,13 @@ async def _scan_and_ingest(
             "matches_found": 0,
             "dms_sent": 0,
             "dms_failed": 0,
+            "gemini_fallback_calls": 0,
+            "doc_alerts_sent": 0,
             "errors": 0,
         }
         loop = asyncio.get_running_loop()
         executor: ProcessPoolExecutor | None = (
-            ProcessPoolExecutor(max_workers=max(1, workers)) if provider == "rapidocr" else None
+            ProcessPoolExecutor(max_workers=max(1, workers)) if provider in ("rapidocr", "hybrid") else None
         )
         try:
             total_batches = (len(pending_posts) + batch_size - 1) // batch_size
@@ -200,11 +222,12 @@ async def _scan_and_ingest(
                 # Separate duplicate hashes vs images requiring OCR
                 post_image_records: dict[int, list[dict[str, Any]]] = {p.post_id: [] for p in batch_posts}
                 post_ok: dict[int, bool] = {p.post_id: True for p in batch_posts}
-                ocr_jobs: list[tuple[int, int, str, str, str, bytes]] = []
+                ocr_jobs: list[tuple[int, int, int, str, str, str, bytes]] = []
                 batch_seen_hashes: set[str] = set()
 
                 for p in batch_posts:
-                    for idx in range(len(p.photo_urls)):
+                    total_imgs = len(p.photo_urls)
+                    for idx in range(total_imgs):
                         img_url, msg_url, img_bytes, err = downloaded[(p.post_id, idx)]
                         if err or img_bytes is None:
                             print(f"  [WARN] post {p.post_id} img {idx} download failed: {err}", flush=True)
@@ -226,22 +249,71 @@ async def _scan_and_ingest(
                             batch_skipped_hashes += 1
                             continue
                         batch_seen_hashes.add(img_sha)
-                        ocr_jobs.append((p.post_id, idx, img_url, msg_url, img_sha, img_bytes))
+                        ocr_jobs.append((p.post_id, idx, total_imgs, img_url, msg_url, img_sha, img_bytes))
 
-                # Run OCR (parallel processes for RapidOCR, sequential with retry for Gemini)
+                # Run OCR (parallel processes for RapidOCR/hybrid, sequential with retry for Gemini)
                 if ocr_jobs:
                     if executor is not None:
                         futures = [
-                            loop.run_in_executor(executor, _ocr_image_bytes_rapidocr, job[5])
+                            loop.run_in_executor(executor, _ocr_image_bytes_rapidocr, job[6])
                             for job in ocr_jobs
                         ]
-                        ocr_results = await asyncio.gather(*futures, return_exceptions=True)
+                        ocr_results = list(await asyncio.gather(*futures, return_exceptions=True))
+                        if provider == "hybrid" and settings.gemini_api_key:
+                            for job_i, (job, res_item) in enumerate(zip(ocr_jobs, ocr_results, strict=True)):
+                                if isinstance(res_item, BaseException):
+                                    continue
+                                pseudo_entries = [
+                                    ExtractedEntry(
+                                        row_number=e.get("row_number"),
+                                        raw_name=str(e.get("raw_name") or ""),
+                                        normalized_name=str(e.get("normalized_name") or ""),
+                                        raw_identifier=e.get("raw_identifier"),
+                                        masked_identifier=e.get("masked_identifier"),
+                                        from_category=e.get("from_category"),
+                                        to_category=e.get("to_category"),
+                                        list_date=e.get("list_date"),
+                                        list_type=str(e.get("list_type") or res_item["doc_type"]),
+                                        confidence=float(e.get("confidence") or 0.0),
+                                    )
+                                    for e in res_item.get("entries") or []
+                                ]
+                                pseudo = OcrPageResult(
+                                    doc_type=res_item["doc_type"],
+                                    list_date=res_item["list_date"],
+                                    entries=pseudo_entries,
+                                    ocr_engine=res_item["ocr_engine"],
+                                )
+                                if should_use_gemini_fallback(pseudo, image_index=job[1], total_images=job[2]):
+                                    totals["gemini_fallback_calls"] += 1
+                                    try:
+                                        g_res = await extract_with_gemini(
+                                            job[6],
+                                            api_key=settings.gemini_api_key,
+                                            model=settings.gemini_model,
+                                        )
+                                        ocr_results[job_i] = {
+                                            "doc_type": g_res.doc_type,
+                                            "list_date": g_res.list_date,
+                                            "ocr_engine": g_res.ocr_engine,
+                                            "entries": [e.to_dict() for e in g_res.entries],
+                                        }
+                                        print(
+                                            f"  [HYBRID] post {job[0]} img {job[1]} escalated -> "
+                                            f"{g_res.ocr_engine} ({g_res.doc_type}, {len(g_res.entries)} rows)",
+                                            flush=True,
+                                        )
+                                    except Exception as exc:
+                                        print(
+                                            f"  [WARN] post {job[0]} img {job[1]} Gemini fallback failed: {exc}",
+                                            flush=True,
+                                        )
                     else:
                         ocr_results = []
                         for job in ocr_jobs:
                             try:
                                 res = await extract_entries_from_image(
-                                    job[5],
+                                    job[6],
                                     provider="gemini",
                                     gemini_api_key=settings.gemini_api_key,
                                     gemini_model=settings.gemini_model,
@@ -256,7 +328,7 @@ async def _scan_and_ingest(
                                 ocr_results.append(exc)
 
                     for job, result in zip(ocr_jobs, ocr_results, strict=True):
-                        post_id, idx, img_url, msg_url, img_sha, _ = job
+                        post_id, idx, _, img_url, msg_url, img_sha, _ = job
                         if isinstance(result, BaseException):
                             print(f"  [WARN] post {post_id} img {idx} OCR failed: {result}", flush=True)
                             post_ok[post_id] = False
@@ -337,6 +409,29 @@ async def _scan_and_ingest(
                                 f"  [DM] subscription={m.get('subscription_id')} status={dm_res.status}{err_suffix}",
                                 flush=True,
                             )
+                    for p in batch_posts:
+                        if p.photo_urls:
+                            continue
+                        media_docs = find_media_document_titles(p.document_titles)
+                        if not media_docs:
+                            continue
+                        print(
+                            f"  [DOC_ONLY] post={p.post_id} files={len(media_docs)} url={p.source_url}",
+                            flush=True,
+                        )
+                        if settings.admin_chat_id and settings.bot_token and settings.bot_api_base_url:
+                            preview = ", ".join(media_docs[:5])
+                            if len(media_docs) > 5:
+                                preview += f" (+{len(media_docs) - 5} more)"
+                            alert_text = (
+                                f"Document-only post detected (post #{p.post_id})\n"
+                                f"Files ({len(media_docs)}): {preview}\n"
+                                f"Source: {p.source_url}\n\n"
+                                "Forward those files to this bot to run OCR and index them."
+                            )
+                            admin_res = await send_bot_dm(settings, settings.admin_chat_id.strip(), alert_text)
+                            if admin_res.status == "sent":
+                                totals["doc_alerts_sent"] += 1
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)
@@ -355,7 +450,7 @@ async def _main() -> None:
     parser.add_argument("--force", action="store_true", help="Re-OCR posts even if already processed")
     parser.add_argument(
         "--provider",
-        choices=["rapidocr", "gemini"],
+        choices=["rapidocr", "hybrid", "gemini"],
         default=None,
         help="Override OCR provider for this run",
     )

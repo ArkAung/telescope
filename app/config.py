@@ -38,9 +38,9 @@ class Settings(BaseSettings):
     firestore_database_id: str = "telescope-db"
 
     # OCR configuration
-    ocr_provider: Literal["rapidocr", "gemini"] = "rapidocr"
+    ocr_provider: Literal["rapidocr", "gemini", "hybrid"] = "rapidocr"
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.1-flash-lite"
 
     # Bot DM notification adapter (generic webhook/REST interface)
     bot_api_base_url: str = ""
@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     bot_deep_link_base: str = ""
     bot_webhook_secret: str | None = None
     bot_webhook_header: str = "X-Bot-Webhook-Secret"
+    admin_chat_id: str | None = None
 
     # Email configuration (optional fallback alongside Bot DM)
     email_provider: Literal["console", "resend", "smtp"] = "console"
@@ -92,8 +93,8 @@ class Settings(BaseSettings):
 
     @property
     def effective_ocr_provider(self) -> str:
-        if self.ocr_provider == "gemini" and self.gemini_api_key:
-            return "gemini"
+        if self.ocr_provider in ("gemini", "hybrid") and self.gemini_api_key:
+            return self.ocr_provider
         return "rapidocr"
 
 

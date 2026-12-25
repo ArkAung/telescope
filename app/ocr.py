@@ -557,25 +557,55 @@ def extract_with_rapidocr(image_bytes: bytes, scale: float = 1.0, autocontrast: 
     return result
 
 
-async def extract_with_gemini(image_bytes: bytes, api_key: str, model: str = "gemini-2.5-flash") -> OcrPageResult:
-    """Optional Gemini Vision API OCR backend for unusual layouts."""
+def should_use_gemini_fallback(
+    rapid_result: OcrPageResult,
+    *,
+    image_index: int = 0,
+    total_images: int = 1,
+) -> bool:
+    """Return True when a RapidOCR result should be escalated to Gemini Vision."""
+    entries = rapid_result.entries
+    if not entries:
+        return image_index > 0 or total_images == 1
+    if len(entries) < 10:
+        return True
+    if rapid_result.doc_type == "numbered_list":
+        return True
+    avg_conf = sum(e.confidence for e in entries) / len(entries)
+    return avg_conf < 0.85
+
+
+async def extract_with_gemini(
+    image_bytes: bytes,
+    api_key: str,
+    model: str = "gemini-3.1-flash-lite",
+    mime_type: str = "image/jpeg",
+) -> OcrPageResult:
+    """Optional Gemini Vision API OCR backend for unusual layouts and PDF documents."""
     b64 = base64.b64encode(image_bytes).decode("ascii")
     prompt = (
-        "Extract every person entry from this scanned document list image. "
+        "You are classifying and extracting data from a document or image posted to a public announcement feed.\n"
+        "Determine if it is a formal PUBLISHED NAME LIST (a table or numbered list of people approved for an "
+        "appointment, renewal, or service).\n"
+        "IMPORTANT: Return doc_type='non_list' and entries=[] for ALL of the following:\n"
+        "- Lost-and-found item photos (bags, envelopes, cash, cards)\n"
+        "- Event invitations, flyers, posters, infographics\n"
+        "- Official policy letters, notices, instructions, or cover pages with no list of people\n"
+        "- Chat or social-media screenshots and scam warnings (even if a person's name appears in the screenshot)\n\n"
         "Return strict JSON matching this schema:\n"
         '{"doc_type": "category_table|id_table|dated_id_table|numbered_list|non_list", '
         '"list_date": "DD-MM-YYYY or null", '
         '"entries": [{"row_number": 1, "name": "FULL NAME", "identifier": "AB12**56 or full or null", '
-        '"from_category": "AA or null", "to_category": "BB or null"}]}. '
-        "If this is a cover letter, notice, or flyer with no list of names, return doc_type=non_list and entries=[]."
+        '"from_category": "AA or null", "to_category": "BB or null"}]}'
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {"x-goog-api-key": api_key}
     payload = {
         "contents": [
             {
                 "parts": [
                     {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                    {"inline_data": {"mime_type": mime_type, "data": b64}},
                 ]
             }
         ],
@@ -584,7 +614,7 @@ async def extract_with_gemini(image_bytes: bytes, api_key: str, model: str = "ge
     async with httpx.AsyncClient(timeout=60.0) as client:
         data: dict[str, Any] = {}
         for attempt in range(3):
-            resp = await client.post(url, json=payload)
+            resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code in (429, 503) and attempt < 2:
                 retry_after = resp.headers.get("Retry-After", "").strip()
                 if retry_after.isdigit():
@@ -629,6 +659,14 @@ async def extract_with_gemini(image_bytes: bytes, api_key: str, model: str = "ge
                 confidence=0.99,
             )
         )
+
+    if not entries:
+        doc_type = "non_list"
+    elif doc_type != "non_list" and any(e.from_category or e.to_category for e in entries):
+        doc_type = "category_table"
+    for entry in entries:
+        entry.list_type = doc_type
+
     return OcrPageResult(
         doc_type=doc_type,
         list_date=list_date,
@@ -642,12 +680,44 @@ async def extract_entries_from_image(
     image_bytes: bytes,
     provider: str = "rapidocr",
     gemini_api_key: str | None = None,
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.1-flash-lite",
+    *,
+    image_index: int = 0,
+    total_images: int = 1,
+    mime_type: str = "image/jpeg",
 ) -> OcrPageResult:
-    """Dispatch OCR extraction to the configured provider."""
+    """Dispatch OCR extraction to the configured provider (rapidocr, gemini, or hybrid)."""
+    if mime_type == "application/pdf":
+        if not gemini_api_key:
+            raise ValueError("GEMINI_API_KEY is required for PDF OCR")
+        return await extract_with_gemini(
+            image_bytes,
+            api_key=gemini_api_key,
+            model=gemini_model,
+            mime_type="application/pdf",
+        )
     if provider == "gemini" and gemini_api_key:
         try:
-            return await extract_with_gemini(image_bytes, api_key=gemini_api_key, model=gemini_model)
+            return await extract_with_gemini(
+                image_bytes,
+                api_key=gemini_api_key,
+                model=gemini_model,
+                mime_type=mime_type,
+            )
         except Exception as exc:
             logger.warning("Gemini OCR failed, falling back to RapidOCR: %s", exc)
+            return extract_with_rapidocr(image_bytes)
+    if provider == "hybrid" and gemini_api_key:
+        rapid = extract_with_rapidocr(image_bytes)
+        if should_use_gemini_fallback(rapid, image_index=image_index, total_images=total_images):
+            try:
+                return await extract_with_gemini(
+                    image_bytes,
+                    api_key=gemini_api_key,
+                    model=gemini_model,
+                    mime_type=mime_type,
+                )
+            except Exception as exc:
+                logger.warning("Hybrid Gemini fallback failed, keeping RapidOCR result: %s", exc)
+        return rapid
     return extract_with_rapidocr(image_bytes)

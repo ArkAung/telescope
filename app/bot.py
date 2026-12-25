@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from app.config import Settings
 from app.matcher import normalize_identifier, normalize_name
+from app.utils import utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+_SUPPORTED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
+_EXT_TO_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+}
+_MAX_BOT_FILE_BYTES = 15_000_000
 
 # Backward-compatible English button constants
 BTN_SEARCH = "🔍 Search a Name"
@@ -496,6 +510,214 @@ async def _handle_link(settings: Settings, db: Any, chat_id: str, code: str) -> 
     ])
 
 
+def is_admin_chat(settings: Settings, chat_id: str) -> bool:
+    """Return True when chat_id matches the configured ADMIN_CHAT_ID in constant time."""
+    admin_id = (settings.admin_chat_id or "").strip()
+    if not admin_id:
+        return False
+    return secrets.compare_digest(str(chat_id).strip(), admin_id)
+
+
+async def download_bot_file(
+    settings: Settings,
+    file_id: str,
+    max_bytes: int = _MAX_BOT_FILE_BYTES,
+) -> bytes:
+    """Fetch a file uploaded or forwarded to the bot via getFile + file download endpoint."""
+    base_url = settings.bot_api_base_url.rstrip("/")
+    token = settings.bot_token or ""
+    if not base_url or not token:
+        raise RuntimeError("BOT_API_BASE_URL and BOT_TOKEN must be configured to download files.")
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        meta_resp = await client.get(f"{base_url}/bot{token}/getFile", params={"file_id": file_id})
+        meta_resp.raise_for_status()
+        meta_json = meta_resp.json()
+        file_path = str((meta_json.get("result") or {}).get("file_path") or "").strip()
+        if not file_path or file_path.startswith("/") or ".." in file_path or "://" in file_path:
+            raise ValueError("Invalid file_path returned by Bot API getFile.")
+
+        file_resp = await client.get(f"{base_url}/file/bot{token}/{file_path}")
+        file_resp.raise_for_status()
+        raw_len = file_resp.headers.get("content-length")
+        if raw_len and raw_len.isdigit() and int(raw_len) > max_bytes:
+            raise ValueError(f"File size exceeds limit ({max_bytes} bytes).")
+        if len(file_resp.content) > max_bytes:
+            raise ValueError(f"File size exceeds limit ({max_bytes} bytes).")
+        return file_resp.content
+
+
+def _extract_media_attachment(message: dict[str, Any]) -> dict[str, Any] | None:
+    doc = message.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        file_name = str(doc.get("file_name") or "document").strip()
+        mime_type = str(doc.get("mime_type") or "").strip().lower()
+        if mime_type not in _SUPPORTED_MIME_TYPES:
+            ext = Path(file_name).suffix.lower()
+            mime_type = _EXT_TO_MIME.get(ext, "")
+        if mime_type in _SUPPORTED_MIME_TYPES:
+            return {
+                "file_id": str(doc["file_id"]),
+                "file_name": file_name,
+                "mime_type": mime_type,
+                "file_size": int(doc.get("file_size") or 0),
+            }
+
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos:
+        largest = photos[-1]
+        if isinstance(largest, dict) and largest.get("file_id"):
+            return {
+                "file_id": str(largest["file_id"]),
+                "file_name": "photo.jpg",
+                "mime_type": "image/jpeg",
+                "file_size": int(largest.get("file_size") or 0),
+            }
+    return None
+
+
+def _extract_forward_metadata(settings: Settings, message: dict[str, Any]) -> dict[str, Any]:
+    username = ""
+    fwd_msg_id: int | None = None
+    fwd_date: int | None = None
+
+    origin = message.get("forward_origin")
+    if isinstance(origin, dict) and origin.get("type") == "channel":
+        chat_obj = origin.get("chat") or {}
+        username = str(chat_obj.get("username") or "").strip()
+        if origin.get("message_id") is not None:
+            fwd_msg_id = int(origin["message_id"])
+        if origin.get("date") is not None:
+            fwd_date = int(origin["date"])
+    else:
+        fwd_chat = message.get("forward_from_chat")
+        if isinstance(fwd_chat, dict):
+            username = str(fwd_chat.get("username") or "").strip()
+        if message.get("forward_from_message_id") is not None:
+            fwd_msg_id = int(message["forward_from_message_id"])
+        if message.get("forward_date") is not None:
+            fwd_date = int(message["forward_date"])
+
+    post_id = fwd_msg_id if fwd_msg_id is not None else 1_000_000 + int(message.get("message_id") or 0)
+    source_name = username or "forwarded"
+    deep_base = settings.bot_deep_link_base.rstrip("/")
+    source_url = f"{deep_base}/{username}/{fwd_msg_id}" if (username and fwd_msg_id is not None and deep_base) else ""
+    raw_ts = fwd_date if fwd_date is not None else message.get("date")
+    if raw_ts is not None:
+        posted_at = datetime.fromtimestamp(int(raw_ts), tz=UTC).isoformat()
+    else:
+        posted_at = utc_now_iso()
+
+    return {
+        "post_id": post_id,
+        "source_name": source_name,
+        "source_url": source_url,
+        "posted_at": posted_at,
+    }
+
+
+async def _handle_admin_media_ingest(
+    settings: Settings,
+    db: Any,
+    chat_id: str,
+    message: dict[str, Any],
+    attachment: dict[str, Any],
+) -> BotReply:
+    menu = main_menu_markup(settings.app_locale)
+    file_name = attachment["file_name"]
+    mime_type = attachment["mime_type"]
+    file_size = int(attachment.get("file_size") or 0)
+
+    if file_size > _MAX_BOT_FILE_BYTES:
+        return BotReply(chat_id, f"Skipped {file_name}: file exceeds 15 MB limit.", menu)
+    if not settings.bot_api_base_url.strip() or not settings.bot_token:
+        return BotReply(
+            chat_id,
+            "Cannot download forwarded file: BOT_API_BASE_URL and BOT_TOKEN are not configured on the server.",
+            menu,
+        )
+
+    from app.ocr import compute_image_sha256, extract_with_gemini, extract_with_rapidocr
+    from app.pipeline import ingest_posts
+
+    try:
+        file_bytes = await download_bot_file(settings, attachment["file_id"])
+    except Exception as exc:
+        logger.warning("Admin media download failed for %s: %s", file_name, exc)
+        return BotReply(chat_id, f"Download failed for {file_name}: {exc}", menu)
+
+    try:
+        if mime_type == "application/pdf":
+            if not settings.gemini_api_key:
+                return BotReply(
+                    chat_id,
+                    f"Cannot process PDF ({file_name}): GEMINI_API_KEY is not configured on the server.",
+                    menu,
+                )
+            ocr_res = await extract_with_gemini(
+                file_bytes,
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+                mime_type="application/pdf",
+            )
+        elif settings.gemini_api_key:
+            ocr_res = await extract_with_gemini(
+                file_bytes,
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+                mime_type=mime_type,
+            )
+        else:
+            try:
+                ocr_res = extract_with_rapidocr(file_bytes)
+            except ImportError:
+                return BotReply(
+                    chat_id,
+                    f"Cannot OCR {file_name}: GEMINI_API_KEY is required in lightweight cloud mode.",
+                    menu,
+                )
+    except Exception as exc:
+        logger.warning("Admin media OCR failed for %s: %s", file_name, exc)
+        return BotReply(chat_id, f"OCR failed for {file_name}: {exc}", menu)
+
+    meta = _extract_forward_metadata(settings, message)
+    caption = str(message.get("caption") or "").strip()
+    img_sha = compute_image_sha256(file_bytes)
+    post_payload = {
+        "post_id": meta["post_id"],
+        "source_name": meta["source_name"],
+        "source_url": meta["source_url"],
+        "posted_at": meta["posted_at"],
+        "caption": caption,
+        "context_caption": caption,
+        "photo_count": 1,
+        "doc_count": 1 if mime_type == "application/pdf" else 0,
+        "status": "processed",
+        "images": [
+            {
+                "image_index": 0,
+                "image_url": "",
+                "image_sha256": img_sha,
+                "message_url": meta["source_url"],
+                "doc_type": ocr_res.doc_type,
+                "list_date": ocr_res.list_date,
+                "ocr_engine": ocr_res.ocr_engine,
+                "entries": [e.to_dict() for e in ocr_res.entries],
+            }
+        ],
+    }
+    res = await ingest_posts(settings, db, [post_payload], notify=True)
+    summary = (
+        f"Processed {file_name}\n"
+        f"Post ID: {meta['post_id']}\n"
+        f"Type: {ocr_res.doc_type}\n"
+        f"Date: {ocr_res.list_date or 'none'}\n"
+        f"Entries: {res.get('entries_ingested', 0)}\n"
+        f"Matches: {res.get('matches_found', 0)}"
+    )
+    return BotReply(chat_id, summary, menu)
+
+
 async def handle_bot_update_rich(
     settings: Settings,
     db: Any,
@@ -505,14 +727,30 @@ async def handle_bot_update_rich(
     message = payload.get("message") or payload.get("edited_message") or {}
     chat = message.get("chat") or {}
     chat_id_raw = chat.get("id")
-    text = (message.get("text") or "").strip()[:200]
-    if chat_id_raw is None or not text:
+    if chat_id_raw is None:
         return None
 
     chat_id = str(chat_id_raw)
     locale = settings.app_locale
     app_name = settings.app_name
     menu = main_menu_markup(locale)
+
+    # Admin-only forwarded media/document ingestion (ignored safely for non-admin chats)
+    attachment = _extract_media_attachment(message)
+    if attachment is not None:
+        if is_admin_chat(settings, chat_id):
+            return await _handle_admin_media_ingest(settings, db, chat_id, message, attachment)
+        return BotReply(chat_id, _help_text(settings.source_label, app_name, locale), menu)
+
+    text = (message.get("text") or "").strip()[:200]
+    if not text:
+        return None
+
+    # Zero-DB helper command to look up chat ID (works even during quota exhaustion)
+    if text.startswith("/"):
+        cmd_first = text.split(maxsplit=1)[0].split("@")[0].lower()
+        if cmd_first in ("/id", "/myid"):
+            return BotReply(chat_id, f"Chat ID: {chat_id}", menu)
 
     # 1. Cancel always clears state and returns to the main menu
     if text in _ALL_BTN_CANCEL or text.split()[0].split("@")[0].lower() == "/cancel":

@@ -45,7 +45,7 @@ All environment variables are listed in `.env.example`. The main ones are:
 | `SOURCE_FEED_URL` | _(empty)_ | Public paginated feed URL to scan |
 | `SOURCE_LABEL` | `Document Feed` | Label shown in the UI and alerts |
 | `STORAGE_BACKEND` | `auto` | `auto`, `sqlite`, or `firestore` |
-| `OCR_PROVIDER` | `rapidocr` | `rapidocr` or `gemini` |
+| `OCR_PROVIDER` | `rapidocr` | `rapidocr`, `hybrid`, or `gemini` |
 | `BOT_API_BASE_URL` | _(empty)_ | Base URL for bot REST API notifications |
 | `BOT_TOKEN` | _(empty)_ | Bot API token |
 | `ADMIN_API_KEY` | _(empty)_ | Shared secret for `POST /api/scan`, `POST /api/ingest`, and `GET /api/posts` |
@@ -63,6 +63,9 @@ Configure these repository secrets in GitHub Actions:
 - `BOT_API_BASE_URL` (optional)
 - `BOT_TOKEN` (optional)
 - `BOT_WEBHOOK_SECRET` (optional)
+- `GEMINI_API_KEY` (optional, enables `hybrid` or `gemini` OCR)
+- `GEMINI_MODEL` (optional, defaults to `gemini-3.1-flash-lite`)
+- `ADMIN_CHAT_ID` (optional, sends alerts when a post only has `.jpg`/`.pdf` document attachments)
 
 ## Development
 

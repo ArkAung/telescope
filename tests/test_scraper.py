@@ -128,3 +128,25 @@ async def test_download_image_rejects_non_http_scheme() -> None:
         await download_image("file:///etc/passwd")
     with pytest.raises(ValueError, match="Unsupported image URL scheme"):
         await download_image("ftp://example.com/image.jpg")
+
+
+def test_find_media_document_titles() -> None:
+    from scripts.scan_once import find_media_document_titles
+
+    docs = [
+        "scan_0001.jpg",
+        "SCAN_0002.JPEG",
+        "page3.png",
+        "page4.webp",
+        "notice.pdf",
+        "notes.txt",
+        "archive.zip",
+    ]
+    assert find_media_document_titles(docs) == [
+        "scan_0001.jpg",
+        "SCAN_0002.JPEG",
+        "page3.png",
+        "page4.webp",
+        "notice.pdf",
+    ]
+

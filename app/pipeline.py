@@ -280,7 +280,12 @@ async def run_scan(
                             logger.info("Post %d img %d skipped (duplicate hash %s)", post.post_id, img_idx, img_sha[:12])
                             continue
 
-                        ocr_res = await _run_ocr_async(settings, img_bytes)
+                        ocr_res = await _run_ocr_async(
+                            settings,
+                            img_bytes,
+                            image_index=img_idx,
+                            total_images=len(post.photo_urls),
+                        )
                         known_hashes.add(img_sha)
                         stored = db.replace_post_image_entries(
                             post_id=post.post_id,
@@ -365,7 +370,13 @@ async def run_scan(
             )
 
 
-async def _run_ocr_async(settings: Settings, img_bytes: bytes):
+async def _run_ocr_async(
+    settings: Settings,
+    img_bytes: bytes,
+    *,
+    image_index: int = 0,
+    total_images: int = 1,
+):
     from app.ocr import extract_entries_from_image, extract_with_rapidocr
 
     provider = settings.effective_ocr_provider
@@ -375,7 +386,28 @@ async def _run_ocr_async(settings: Settings, img_bytes: bytes):
             provider="gemini",
             gemini_api_key=settings.gemini_api_key,
             gemini_model=settings.gemini_model,
+            image_index=image_index,
+            total_images=total_images,
         )
+    if provider == "hybrid":
+        try:
+            return await extract_entries_from_image(
+                img_bytes,
+                provider="hybrid",
+                gemini_api_key=settings.gemini_api_key,
+                gemini_model=settings.gemini_model,
+                image_index=image_index,
+                total_images=total_images,
+            )
+        except ImportError:
+            return await extract_entries_from_image(
+                img_bytes,
+                provider="gemini",
+                gemini_api_key=settings.gemini_api_key,
+                gemini_model=settings.gemini_model,
+                image_index=image_index,
+                total_images=total_images,
+            )
     try:
         return await asyncio.to_thread(extract_with_rapidocr, img_bytes)
     except ImportError as exc:

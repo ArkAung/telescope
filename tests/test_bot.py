@@ -276,3 +276,121 @@ async def test_bot_duplicate_alert_and_per_chat_limit(tmp_path: Path) -> None:
     assert len(db.list_subscriptions_by_chat_id("9191")) == 10
 
 
+async def test_bot_id_command_makes_no_db_calls(tmp_path: Path) -> None:
+    class _ForbiddenDB:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"DB method {name} should not be called for /id")
+
+    settings = Settings(data_dir=str(tmp_path), source_label="Sample Feed")
+    res = await handle_bot_update_rich(settings, _ForbiddenDB(), {"message": {"chat": {"id": 424242}, "text": "/id"}})
+    assert res is not None
+    assert res.chat_id == "424242"
+    assert "424242" in res.text
+
+
+async def test_bot_media_ignored_for_non_admin(tmp_path: Path) -> None:
+    settings, db = _setup(tmp_path)
+    settings.admin_chat_id = "999999"
+    res = await handle_bot_update_rich(
+        settings,
+        db,
+        {
+            "message": {
+                "chat": {"id": 123456},
+                "document": {
+                    "file_id": "abc",
+                    "file_name": "scan_01.jpg",
+                    "mime_type": "image/jpeg",
+                    "file_size": 1000,
+                },
+            }
+        },
+    )
+    assert res is not None
+    assert BTN_SEARCH in res.text
+    assert "Processed" not in res.text
+
+
+async def test_bot_admin_forwarded_file_ingests_and_notifies(tmp_path: Path, monkeypatch) -> None:
+    from app import bot, notifier, ocr
+
+    settings = Settings(
+        data_dir=str(tmp_path),
+        source_label="Sample Feed",
+        bot_api_base_url="https://api.example.com",
+        bot_token="tok",
+        bot_deep_link_base="https://links.example.com",
+        gemini_api_key="gem-key",
+        admin_chat_id="999999",
+    )
+    db = Database(settings.db_path)
+    db.create_subscription(
+        name="ALEX MORGAN",
+        normalized_name="ALEX MORGAN",
+        masked_identifier="AB12**56",
+        notify_channel="bot_dm",
+        bot_chat_id="5555",
+    )
+
+    async def _fake_download(cfg, file_id, max_bytes=15_000_000):
+        return b"fake-jpeg-bytes"
+
+    async def _fake_gemini(image_bytes, api_key, model="gemini-3.1-flash-lite", mime_type="image/jpeg"):
+        return ocr.OcrPageResult(
+            doc_type="id_table",
+            list_date="15-01-2027",
+            ocr_engine=f"gemini:{model}",
+            entries=[
+                ocr.ExtractedEntry(
+                    row_number=1,
+                    raw_name="ALEX MORGAN",
+                    normalized_name="ALEX MORGAN",
+                    raw_identifier="AB12**56",
+                    masked_identifier="AB12**56",
+                    list_date="15-01-2027",
+                    list_type="id_table",
+                    confidence=0.99,
+                )
+            ],
+        )
+
+    sent_dms: list[tuple[str, str]] = []
+
+    async def _fake_send_dm(cfg, chat_id, text, reply_markup=None):
+        sent_dms.append((chat_id, text))
+        return bot.BotSendResult(status="sent")
+
+    monkeypatch.setattr(bot, "download_bot_file", _fake_download)
+    monkeypatch.setattr(ocr, "extract_with_gemini", _fake_gemini)
+    monkeypatch.setattr(bot, "send_bot_dm", _fake_send_dm)
+    monkeypatch.setattr(notifier, "send_bot_dm", _fake_send_dm)
+
+    res = await handle_bot_update_rich(
+        settings,
+        db,
+        {
+            "message": {
+                "message_id": 77,
+                "chat": {"id": 999999},
+                "forward_origin": {
+                    "type": "channel",
+                    "chat": {"username": "samplefeed"},
+                    "message_id": 345,
+                    "date": 1795783648,
+                },
+                "document": {
+                    "file_id": "doc-345",
+                    "file_name": "20261127_0001.jpg",
+                    "mime_type": "image/jpeg",
+                    "file_size": 12345,
+                },
+            }
+        },
+    )
+    assert res is not None
+    assert "Processed 20261127_0001.jpg" in res.text
+    assert "Post ID: 345" in res.text
+    assert "Entries: 1" in res.text
+    assert "Matches: 1" in res.text
+    assert any("ALEX MORGAN" in e["raw_name"] for e in db.search_entries(query="ALEX"))
+    assert len(sent_dms) == 1 and sent_dms[0][0] == "5555"

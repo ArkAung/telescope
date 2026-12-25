@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.gzip import GZipMiddleware
 
-from app.bot import handle_bot_update_rich, main_menu_markup, send_bot_dm
+from app.bot import handle_bot_update_rich, is_admin_chat, main_menu_markup, send_bot_dm
 from app.config import Settings, get_settings
 from app.matcher import normalize_identifier, normalize_name
 from app.pipeline import ingest_posts, match_and_notify_for_entries, run_scan
@@ -550,8 +550,9 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         message = payload.get("message") or payload.get("edited_message") or {}
         chat_id_raw = (message.get("chat") or {}).get("id")
         if chat_id_raw is not None and cfg_.rate_limit_enabled:
+            chat_limit = 40 if is_admin_chat(cfg_, str(chat_id_raw)) else 25
             allowed_chat, _ = app.state.limiter.check(
-                "webhook_chat", str(chat_id_raw), limit=25, window_seconds=60
+                "webhook_chat", str(chat_id_raw), limit=chat_limit, window_seconds=60
             )
             if not allowed_chat:
                 slow_text = (
