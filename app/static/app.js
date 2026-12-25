@@ -346,7 +346,7 @@
               </ol>
               <a class="btn btn-primary btn-activate" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">Open @${esc(currentBotHandle)} &amp; Tap Start ↗</a>
               <p class="bot-tip">
-                Inside <strong>@${esc(currentBotHandle)}</strong>, you can also send <code>/list</code>, <code>/search NAME</code>, or <code>/stop</code> anytime.
+                Inside <strong>@${esc(currentBotHandle)}</strong>, use the menu buttons anytime to search lists, watch another name, or manage your alerts.
               </p>
               <details class="manual-link-details">
                 <summary>Button didn't open? Connect manually</summary>

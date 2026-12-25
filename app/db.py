@@ -106,6 +106,13 @@ CREATE TABLE IF NOT EXISTS scan_runs (
     matches_found INTEGER DEFAULT 0,
     error_message TEXT
 );
+
+CREATE TABLE IF NOT EXISTS bot_sessions (
+    chat_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    pending_name TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -600,3 +607,32 @@ class Database:
                 "matched_subscriptions": int(matched_subs),
                 "last_scan": dict(last_scan) if last_scan else None,
             }
+
+    # ── Bot Conversation Sessions ───────────────────────────────────────────
+
+    def get_bot_session(self, chat_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT chat_id, state, pending_name, updated_at FROM bot_sessions WHERE chat_id = ?",
+                (str(chat_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def set_bot_session(self, chat_id: str, state: str, pending_name: str | None = None) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO bot_sessions (chat_id, state, pending_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    state = excluded.state,
+                    pending_name = excluded.pending_name,
+                    updated_at = excluded.updated_at
+                """,
+                (str(chat_id), state, pending_name, utc_now_iso()),
+            )
+
+    def clear_bot_session(self, chat_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM bot_sessions WHERE chat_id = ?", (str(chat_id),))
+

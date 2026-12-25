@@ -220,6 +220,8 @@ def test_ingest_and_bot_webhook_security(tmp_path: Path) -> None:
     assert "TAYLOR KIM" in hook_body["reply"]
     assert hook_body["method"] == "sendMessage"
     assert hook_body["chat_id"] == 998877
+    assert "reply_markup" in hook_body
+    assert "keyboard" in hook_body["reply_markup"]
 
 
 def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:

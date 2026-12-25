@@ -40,6 +40,7 @@ class FirestoreDatabase:
         self.subscriptions = self.client.collection("subscriptions")
         self.notifications = self.client.collection("notifications")
         self.scan_runs = self.client.collection("scan_runs")
+        self.bot_sessions = self.client.collection("bot_sessions")
         self._entries_cache: list[dict[str, Any]] | None = None
         self._entries_cache_ts: float = 0.0
         self._cache_ttl_sec: float = 300.0
@@ -471,6 +472,31 @@ class FirestoreDatabase:
             snap.reference.update({"status": "unsubscribed"})
             count += 1
         return count
+
+    def get_bot_session(self, chat_id: str) -> dict[str, Any] | None:
+        snap = self.bot_sessions.document(str(chat_id)).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return {
+            "chat_id": str(chat_id),
+            "state": data.get("state"),
+            "pending_name": data.get("pendingName"),
+            "updated_at": data.get("updatedAt"),
+        }
+
+    def set_bot_session(self, chat_id: str, state: str, pending_name: str | None = None) -> None:
+        self.bot_sessions.document(str(chat_id)).set(
+            {
+                "chatId": str(chat_id),
+                "state": state,
+                "pendingName": pending_name,
+                "updatedAt": utc_now_iso(),
+            }
+        )
+
+    def clear_bot_session(self, chat_id: str) -> None:
+        self.bot_sessions.document(str(chat_id)).delete()
 
     def list_active_subscriptions(self) -> list[dict[str, Any]]:
         query = self.subscriptions.where(filter=FieldFilter("status", "==", "active"))

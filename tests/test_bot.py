@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.bot import format_match_dm, handle_bot_update
+from app.bot import (
+    BTN_CANCEL,
+    BTN_LIST,
+    BTN_SEARCH,
+    BTN_SKIP_ID,
+    BTN_STOP,
+    BTN_WATCH,
+    format_match_dm,
+    handle_bot_update,
+    handle_bot_update_rich,
+)
 from app.config import Settings
 from app.db import Database
 
@@ -55,9 +65,11 @@ def _setup(tmp_path: Path) -> tuple[Settings, Database]:
 
 async def test_bot_start_help_and_search(tmp_path: Path) -> None:
     settings, db = _setup(tmp_path)
-    cid, reply = await handle_bot_update(settings, db, {"message": {"chat": {"id": 1001}, "text": "/start"}})
-    assert cid == "1001"
-    assert reply and "/watch" in reply
+    res = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 1001}, "text": "/start"}})
+    assert res is not None
+    assert res.chat_id == "1001"
+    assert BTN_SEARCH in res.text and BTN_WATCH in res.text
+    assert res.reply_markup and "keyboard" in res.reply_markup
 
     _, s_reply = await handle_bot_update(settings, db, {"message": {"chat": {"id": 1001}, "text": "/search ALEX"}})
     assert s_reply and "ALEX MORGAN" in s_reply and "AB12**56" in s_reply
@@ -103,3 +115,43 @@ async def test_bot_link_connects_web_subscription(tmp_path: Path) -> None:
 
     dm = format_match_dm(db.list_entries()[0], "Sample Feed")
     assert "Sample Feed" in dm and "https://example.com/posts/701" in dm
+
+
+async def test_bot_guided_button_flows(tmp_path: Path) -> None:
+    settings, db = _setup(tmp_path)
+    chat = {"id": 4004}
+
+    # 1. Search button -> type name -> match + main menu keyboard
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_SEARCH}})
+    assert r and "Who would you like to search" in r.text
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "ALEX"}})
+    assert r and "ALEX MORGAN" in r.text and r.reply_markup and r.reply_markup["keyboard"][0][0]["text"] == BTN_SEARCH
+
+    # 2. Watch button -> enter future name -> skip ID -> active alert
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_WATCH}})
+    assert r and "English name" in r.text
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "TAYLOR LEE"}})
+    assert r and BTN_SKIP_ID in r.text
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_SKIP_ID}})
+    assert r and "Alert active for TAYLOR LEE (name-only)" in r.text
+
+    # 3. Watch button -> invalid ID reprompt -> valid 6-char ID -> instant match
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_WATCH}})
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "ALEX MORGAN"}})
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "???"}})
+    assert r and "couldn't recognize" in r.text
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "AB1256"}})
+    assert r and "already found a match" in r.text and "AB12**56" in r.text
+
+    # 4. List & Stop buttons
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_LIST}})
+    assert r and "TAYLOR LEE" in r.text
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_STOP}})
+    assert r and "Stopped 1" in r.text
+
+    # 5. Cancel mid-flow restores main menu cleanly
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_WATCH}})
+    r = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": BTN_CANCEL}})
+    assert r and "Cancelled" in r.text and r.reply_markup and r.reply_markup["keyboard"][0][0]["text"] == BTN_SEARCH
+    assert db.get_bot_session("4004") is None
+

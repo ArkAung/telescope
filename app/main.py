@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from app.bot import handle_bot_update, send_bot_dm
+from app.bot import handle_bot_update_rich, send_bot_dm
 from app.config import Settings, get_settings
 from app.matcher import normalize_identifier, normalize_name
 from app.pipeline import ingest_posts, match_and_notify_for_entries, run_scan
@@ -274,21 +274,24 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             if provided != cfg_.bot_webhook_secret:
                 raise HTTPException(status_code=401, detail="Invalid webhook secret.")
         payload = await request.json()
-        chat_id, reply = await handle_bot_update(cfg_, db_, payload)
-        if chat_id and reply:
-            if cfg_.bot_token:
-                await send_bot_dm(cfg_, chat_id, reply)
-                return {"ok": True, "reply": reply}
-            chat_target: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
-            return {
-                "ok": True,
-                "reply": reply,
-                "method": "sendMessage",
-                "chat_id": chat_target,
-                "text": reply,
-                "disable_web_page_preview": True,
-            }
-        return {"ok": True, "reply": reply}
+        res = await handle_bot_update_rich(cfg_, db_, payload)
+        if res is None:
+            return {"ok": True, "reply": None}
+        if cfg_.bot_token:
+            await send_bot_dm(cfg_, res.chat_id, res.text, reply_markup=res.reply_markup)
+            return {"ok": True, "reply": res.text}
+        chat_target: int | str = int(res.chat_id) if str(res.chat_id).lstrip("-").isdigit() else res.chat_id
+        body: dict[str, Any] = {
+            "ok": True,
+            "reply": res.text,
+            "method": "sendMessage",
+            "chat_id": chat_target,
+            "text": res.text,
+            "disable_web_page_preview": True,
+        }
+        if res.reply_markup:
+            body["reply_markup"] = res.reply_markup
+        return body
 
     @app.get("/api/ingest/state")
     async def ingest_state(
