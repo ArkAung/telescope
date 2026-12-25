@@ -271,14 +271,23 @@ def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
     assert 'method="post"' in page.text.lower()
     assert page.headers.get("cache-control") == "no-store"
 
-    # Explicit POST /unsubscribe completes the unsubscribe
+    # Explicit POST /unsubscribe hard-deletes the subscription
     confirm_page = client.post("/unsubscribe", content=f"token={token}", headers={"Content-Type": "application/x-www-form-urlencoded"})
     assert confirm_page.status_code == 200
     assert "you are unsubscribed" in confirm_page.text.lower()
+    assert client.get(unsub_url).status_code == 404
+    assert client.post("/api/unsubscribe", params={"token": token}).status_code == 404
 
-    api_unsub = client.post("/api/unsubscribe", params={"token": token})
+    sub2 = client.post(
+        "/api/subscriptions",
+        json={"name": "Dana Echo", "identifier": None, "notify_channel": "email", "email": "dana@example.com"},
+    )
+    assert sub2.status_code == 201
+    token2 = sub2.json()["unsubscribe_url"].split("token=")[-1]
+    api_unsub = client.post("/api/unsubscribe", params={"token": token2})
     assert api_unsub.status_code == 200
     assert api_unsub.json()["status"] == "unsubscribed"
+    assert client.post("/api/unsubscribe", params={"token": token2}).status_code == 404
 
     denied = client.post("/api/scan")
     assert denied.status_code == 401
@@ -455,11 +464,29 @@ def test_search_blocks_empty_dump_and_strips_raw_identifier(tmp_path: Path) -> N
 
     assert client.get("/api/search", params={"q": ""}).json()["count"] == 0
     assert client.get("/api/search", params={"q": "J"}).json()["count"] == 0
-    res = client.get("/api/search", params={"q": "JANE"}).json()
+    assert client.get("/api/search", params={"q": "JA"}).json()["count"] == 0
+    post_short = client.post("/api/search", json={"q": "JA"})
+    assert post_short.status_code == 200
+    assert post_short.headers.get("cache-control") == "no-store"
+    assert post_short.json()["count"] == 0
+
+    post_res = client.post("/api/search", json={"q": "JANE", "limit": 10})
+    assert post_res.status_code == 200
+    assert post_res.headers.get("cache-control") == "no-store"
+    res = post_res.json()
     assert res["count"] == 1
     assert res["results"][0]["masked_identifier"] == "AB12**56"
     assert "raw_identifier" not in res["results"][0]
     assert "AB123456" not in str(res)
+
+    assert client.post("/api/search", json={"q": "JANE", "limit": 25}).status_code == 422
+
+
+def test_search_rate_limit_enforces_per_minute_cap(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    statuses = [client.post("/api/search", json={"q": "JANE"}).status_code for _ in range(21)]
+    assert statuses[:20] == [200] * 20
+    assert statuses[20] == 429
 
 
 def test_rate_limiting_returns_429(tmp_path: Path) -> None:

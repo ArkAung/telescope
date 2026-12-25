@@ -193,11 +193,18 @@ async def _enforce_max_body(request: Request, max_bytes: int) -> None:
 
 
 _MAX_BODY_BY_PATH = {
+    "/api/search": 2_048,
     "/api/subscriptions": 16_384,
     "/api/bot/webhook": 65_536,
     "/api/ingest": 10_485_760,
     "/unsubscribe": 4_096,
 }
+
+
+class SearchRequest(BaseModel):
+    q: str = Field(default="", max_length=100)
+    identifier: str = Field(default="", max_length=30)
+    limit: int = Field(default=10, ge=1, le=10)
 
 
 def create_app(settings: Settings | None = None, db: Any | None = None) -> FastAPI:
@@ -485,17 +492,20 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.get("/api/search")
-    async def search(
+    async def _execute_search(
         request: Request,
-        q: str = Query(default="", max_length=100),
-        identifier: str = Query(default="", max_length=30),
-        limit: int = Query(default=25, ge=1, le=30),
-        db_: Any = Depends(get_db),
-        cfg_: Settings = Depends(get_cfg),
+        response: Response,
+        q: str,
+        identifier: str,
+        limit: int,
+        db_: Any,
+        cfg_: Settings,
     ) -> dict[str, Any]:
-        _enforce_rate_limit(app.state.limiter, cfg_, request, "search", limit=60, window_seconds=60)
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "search", limit=20, window_seconds=60)
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "search_daily", limit=100, window_seconds=86_400)
+        response.headers["Cache-Control"] = "no-store"
 
+        capped_limit = min(max(1, limit), 10)
         masked = None
         if identifier.strip():
             masked = normalize_identifier(identifier)
@@ -503,14 +513,14 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
                 return {"results": [], "masked_identifier_query": None, "count": 0}
 
         cleaned_q = q.strip()
-        if len(cleaned_q) < 2 and not masked:
+        if len(cleaned_q) < 3 and not masked:
             return {"results": [], "masked_identifier_query": None, "count": 0}
 
         raw_results = await asyncio.to_thread(
             db_.search_entries,
             query=cleaned_q,
             masked_identifier=masked,
-            limit=limit,
+            limit=capped_limit,
         )
         results = [_sanitize_public_entry(r) for r in raw_results]
         return {
@@ -518,6 +528,28 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             "masked_identifier_query": masked,
             "count": len(results),
         }
+
+    @app.post("/api/search")
+    async def search_post(
+        request: Request,
+        response: Response,
+        payload: SearchRequest,
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        return await _execute_search(request, response, payload.q, payload.identifier, payload.limit, db_, cfg_)
+
+    @app.get("/api/search")
+    async def search(
+        request: Request,
+        response: Response,
+        q: str = Query(default="", max_length=100),
+        identifier: str = Query(default="", max_length=30),
+        limit: int = Query(default=10, ge=1, le=10),
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        return await _execute_search(request, response, q, identifier, limit, db_, cfg_)
 
     @app.get("/api/posts")
     async def posts(
@@ -574,7 +606,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
                 }
 
         try:
-            res = await handle_bot_update_rich(cfg_, db_, payload)
+            res = await handle_bot_update_rich(
+                cfg_,
+                db_,
+                payload,
+                limiter=app.state.limiter if cfg_.rate_limit_enabled else None,
+            )
         except Exception as exc:
             if not _is_quota_error(exc):
                 raise

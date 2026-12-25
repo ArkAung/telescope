@@ -12,7 +12,8 @@
       searchIdToggleOpen: "− Hide optional ID",
       searchIdLabel: "Partial ID (optional — first 2 letters + 2 digits + last 2 digits)",
       searchIdPlaceholder: "e.g. AB12**56 or AB1256",
-      searchIdle: "Type at least 2 letters to check all indexed lists.",
+      searchIdle: "Type at least 3 letters to check all indexed lists.",
+      searchTooShort: "Enter at least 3 letters (or add a partial ID).",
       searching: "Searching…",
       searchFailed: "Search failed. Please try again.",
       busyError: "Service is temporarily busy. Please try again in a few minutes.",
@@ -84,7 +85,8 @@
       searchIdToggleOpen: "− နံပါတ်အတို မထည့်တော့ပါ",
       searchIdLabel: "နံပါတ်အတို (ရှေ့စာလုံး ၂ + ဂဏန်း ၂ + နောက်ဂဏန်း ၂)",
       searchIdPlaceholder: "ဥပမာ - AB12**56 သို့ AB1256",
-      searchIdle: "စာလုံး ၂ လုံးအထက် ရိုက်ထည့်ပြီး ချက်ချင်း ရှာဖွေနိုင်ပါတယ်။",
+      searchIdle: "စာလုံး ၃ လုံးအထက် ရိုက်ထည့်ပြီး ချက်ချင်း ရှာဖွေနိုင်ပါတယ်။",
+      searchTooShort: "အနည်းဆုံး စာလုံး ၃ လုံး (သို့) နံပါတ် ရိုက်ထည့်ပေးပါ။",
       searching: "ရှာဖွေနေပါသည်…",
       searchFailed: "ရှာဖွေလို့ မရသေးပါ။ ခဏနေပြီး ထပ်စမ်းကြည့်ပေးပါ။",
       busyError: "လက်ရှိ ဝန်ဆောင်မှု ယာယီ မအားလပ်သေးပါ။ ခဏနေပြီး ထပ်စမ်းကြည့်ပေးပါ။",
@@ -464,18 +466,29 @@
     const meta = document.getElementById("searchMeta");
     const container = document.getElementById("searchResults");
 
-    if (!q && !identifier) {
+    let safeIdentifier = identifier;
+    if (identifier) {
+      const parsed = maskIdentifierPreview(identifier);
+      if (parsed.state === "valid") {
+        safeIdentifier = `${parsed.prefix}**${parsed.suffix}`;
+      }
+    }
+
+    if (!q && !safeIdentifier) {
       lastSearchPayload = null;
       meta.textContent = d.searchIdle;
       container.innerHTML = "";
       return;
     }
 
-    const params = new URLSearchParams();
-    if (q) params.set("q", q);
-    if (identifier) params.set("identifier", identifier);
-    params.set("limit", "25");
-    const cacheKey = params.toString().toLowerCase();
+    if (q.length < 3 && !safeIdentifier) {
+      lastSearchPayload = null;
+      meta.textContent = d.searchTooShort;
+      container.innerHTML = "";
+      return;
+    }
+
+    const cacheKey = `${q.toLowerCase()}|${safeIdentifier.toLowerCase()}|10`;
 
     const cached = searchCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL_MS) {
@@ -486,7 +499,11 @@
 
     meta.textContent = d.searching;
     try {
-      const res = await fetch(`/api/search?${params.toString()}`);
+      const res = await fetch("/api/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q, identifier: safeIdentifier, limit: 10 }),
+      });
       if (!res.ok) {
         lastSearchPayload = null;
         container.innerHTML = "";

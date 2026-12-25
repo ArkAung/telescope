@@ -19,6 +19,7 @@ def main() -> None:
         proxy_headers=True,
         forwarded_allow_ips="*",
         server_header=False,
+        access_log=not bool(os.environ.get("K_SERVICE")),
     )
 
 

@@ -501,7 +501,7 @@ class Database:
     def unsubscribe_by_chat_id(self, chat_id: str) -> int:
         with self.connect() as conn:
             cur = conn.execute(
-                "UPDATE subscriptions SET status = 'unsubscribed' WHERE bot_chat_id = ? AND status = 'active'",
+                "DELETE FROM subscriptions WHERE bot_chat_id = ? AND status = 'active'",
                 (str(chat_id),),
             )
             return int(cur.rowcount)
@@ -528,12 +528,8 @@ class Database:
             row = conn.execute("SELECT * FROM subscriptions WHERE unsubscribe_token = ?", (token,)).fetchone()
             if not row:
                 return None
-            conn.execute(
-                "UPDATE subscriptions SET status = 'unsubscribed' WHERE id = ?",
-                (row["id"],),
-            )
-            updated = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (row["id"],)).fetchone()
-            return dict(updated)
+            conn.execute("DELETE FROM subscriptions WHERE id = ?", (row["id"],))
+            return {**dict(row), "status": "unsubscribed"}
 
     def has_notification(self, subscription_id: int | str, post_id: int, entry_id: int | str) -> bool:
         with self.connect() as conn:

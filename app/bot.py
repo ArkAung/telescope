@@ -327,6 +327,10 @@ def _split_name_and_optional_id(args: str) -> tuple[str, str | None]:
 def _run_search_reply(db: Any, args: str, locale: str = "en") -> str:
     b = _btns(locale)
     raw_name, masked_id = _split_name_and_optional_id(args)
+    if len(normalize_name(raw_name)) < 3 and not masked_id:
+        if locale == "my":
+            return "အနည်းဆုံး စာလုံး ၃ လုံး (သို့) နံပါတ် ရိုက်ထည့်ပြီး ရှာပေးပါ။"
+        return "Please enter at least 3 letters (or include a partial ID)."
     results = db.search_entries(query=raw_name, masked_identifier=masked_id, limit=8)
     if not results:
         if locale == "my":
@@ -718,10 +722,31 @@ async def _handle_admin_media_ingest(
     return BotReply(chat_id, summary, menu)
 
 
+def _action_rate_limit_text(locale: str) -> str:
+    if locale == "my":
+        return "တောင်းဆိုမှု အကြိမ်အရေအတွက် များနေပါပြီ။ ခဏနေပြီး ပြန်လည် စမ်းကြည့်ပေးပါ။"
+    return "You've reached the limit for this action. Please wait a bit and try again."
+
+
+def _check_chat_limit(
+    limiter: Any,
+    settings: Settings,
+    chat_id: str,
+    bucket: str,
+    limit: int,
+    window_seconds: int,
+) -> bool:
+    if limiter is None or not settings.rate_limit_enabled or is_admin_chat(settings, chat_id):
+        return True
+    allowed, _ = limiter.check(bucket, chat_id, limit=limit, window_seconds=window_seconds)
+    return bool(allowed)
+
+
 async def handle_bot_update_rich(
     settings: Settings,
     db: Any,
     payload: dict[str, Any],
+    limiter: Any = None,
 ) -> BotReply | None:
     """Process an incoming webhook update and return a localized BotReply with keyboard markup."""
     message = payload.get("message") or payload.get("edited_message") or {}
@@ -774,6 +799,21 @@ async def handle_bot_update_rich(
         db.clear_bot_session(chat_id)
         return BotReply(chat_id, _stop_alerts_reply(db, chat_id, locale), menu)
 
+    def _allow_search() -> bool:
+        return (
+            _check_chat_limit(limiter, settings, chat_id, "bot_search_min", limit=10, window_seconds=60)
+            and _check_chat_limit(limiter, settings, chat_id, "bot_search_day", limit=50, window_seconds=86_400)
+        )
+
+    def _allow_link() -> bool:
+        return (
+            _check_chat_limit(limiter, settings, chat_id, "bot_link_min", limit=5, window_seconds=60)
+            and _check_chat_limit(limiter, settings, chat_id, "bot_link_day", limit=15, window_seconds=86_400)
+        )
+
+    def _allow_watch() -> bool:
+        return _check_chat_limit(limiter, settings, chat_id, "bot_watch_day", limit=15, window_seconds=86_400)
+
     # 3. Slash commands (kept as power-user / deep-link shortcuts)
     if text.startswith("/"):
         db.clear_bot_session(chat_id)
@@ -783,6 +823,8 @@ async def handle_bot_update_rich(
 
         if cmd == "/start":
             if args:
+                if not _allow_link():
+                    return BotReply(chat_id, _action_rate_limit_text(locale), menu)
                 return BotReply(chat_id, await _handle_link(settings, db, chat_id, args), menu)
             return BotReply(chat_id, _help_text(settings.source_label, app_name, locale), menu)
 
@@ -793,6 +835,8 @@ async def handle_bot_update_rich(
             if not args:
                 msg = "အသုံးပြုနည်း: /link CODE" if locale == "my" else "Usage: /link CODE"
                 return BotReply(chat_id, msg, menu)
+            if not _allow_link():
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
             return BotReply(chat_id, await _handle_link(settings, db, chat_id, args), menu)
 
         if cmd == "/watch":
@@ -802,6 +846,8 @@ async def handle_bot_update_rich(
             raw_name, masked_id = _split_name_and_optional_id(args)
             if len(normalize_name(raw_name)) < 2:
                 return BotReply(chat_id, _prompt_short_name(locale), menu)
+            if not _allow_watch():
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
             reply_text = await _create_watch_reply(settings, db, chat_id, raw_name, masked_id)
             return BotReply(chat_id, reply_text, menu)
 
@@ -809,6 +855,8 @@ async def handle_bot_update_rich(
             if not args:
                 db.set_bot_session(chat_id, "awaiting_search")
                 return BotReply(chat_id, _prompt_search(locale, settings.id_label_my), cancel_markup(locale))
+            if not _allow_search():
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
             return BotReply(chat_id, _run_search_reply(db, args, locale), menu)
 
         if cmd == "/list":
@@ -826,6 +874,8 @@ async def handle_bot_update_rich(
 
         if state == "awaiting_search":
             db.clear_bot_session(chat_id)
+            if not _allow_search():
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
             return BotReply(chat_id, _run_search_reply(db, text, locale), menu)
 
         if state == "awaiting_watch_name":
@@ -835,6 +885,8 @@ async def handle_bot_update_rich(
             clean_name = raw_name.upper().strip()
             if masked_id is not None:
                 db.clear_bot_session(chat_id)
+                if not _allow_watch():
+                    return BotReply(chat_id, _action_rate_limit_text(locale), menu)
                 reply_text = await _create_watch_reply(settings, db, chat_id, clean_name, masked_id)
                 return BotReply(chat_id, reply_text, menu)
 
@@ -853,6 +905,8 @@ async def handle_bot_update_rich(
 
             if text in _ALL_BTN_SKIP_ID or text.lower() in ("skip", "none", "no", "မထည့်ပါ"):
                 db.clear_bot_session(chat_id)
+                if not _allow_watch():
+                    return BotReply(chat_id, _action_rate_limit_text(locale), menu)
                 reply_text = await _create_watch_reply(settings, db, chat_id, pending_name, None)
                 return BotReply(chat_id, reply_text, menu)
 
@@ -861,6 +915,8 @@ async def handle_bot_update_rich(
                 return BotReply(chat_id, _prompt_invalid_id(locale), id_choice_markup(locale))
 
             db.clear_bot_session(chat_id)
+            if not _allow_watch():
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
             reply_text = await _create_watch_reply(settings, db, chat_id, pending_name, masked_id)
             return BotReply(chat_id, reply_text, menu)
 
@@ -872,9 +928,10 @@ async def handle_bot_update(
     settings: Settings,
     db: Any,
     payload: dict[str, Any],
+    limiter: Any = None,
 ) -> tuple[str | None, str | None]:
     """Backward-compatible wrapper returning (chat_id, reply_text)."""
-    res = await handle_bot_update_rich(settings, db, payload)
+    res = await handle_bot_update_rich(settings, db, payload, limiter=limiter)
     if res is None:
         return None, None
     return res.chat_id, res.text

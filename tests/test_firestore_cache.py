@@ -103,6 +103,8 @@ def _apply_updates(existing: dict[str, Any], updates: dict[str, Any]) -> dict[st
     for k, v in updates.items():
         if type(v).__name__ == "Increment":
             merged[k] = int(merged.get(k, 0)) + int(v.value)
+        elif v is firestore_db_module.firestore.DELETE_FIELD:
+            merged.pop(k, None)
         else:
             merged[k] = v
     return merged
@@ -347,19 +349,22 @@ def test_subscription_counters_stay_synced_in_meta_stats() -> None:
     assert initial["active_subscriptions"] == 0
     assert initial["matched_subscriptions"] == 0
 
-    # Unlinked web alert starts pending_link and must NOT inflate active_subscriptions
+    # Unlinked web alert starts pending_link with expiresAt (~48h) and must NOT inflate active_subscriptions
     pending = db.create_subscription("PENDING WEB", "PENDING WEB", None)
     assert pending["status"] == "pending_link"
+    assert "expiresAt" in store["subscriptions"][pending["id"]]
     assert db.get_stats()["active_subscriptions"] == 0
 
-    # Linking flips pending_link -> active and increments active_subscriptions by 1
+    # Linking flips pending_link -> active, clears expiresAt, and increments active_subscriptions by 1
     linked = db.link_bot_chat(pending["bot_link_token"], "1001")
     assert linked is not None and linked["status"] == "active"
+    assert "expiresAt" not in store["subscriptions"][pending["id"]]
     assert db.get_stats()["active_subscriptions"] == 1
 
     sub1 = db.create_subscription("ALEX MORGAN", "ALEX MORGAN", None, bot_chat_id="1002")
     sub2 = db.create_subscription("JANE DOE", "JANE DOE", None, bot_chat_id="1003")
     db.mark_subscription_matched(sub1["id"])
+    assert "expiresAt" in store["subscriptions"][sub1["id"]]
 
     db_fresh, client_fresh = _make_db(store)
     stats = db_fresh.get_stats()
@@ -367,7 +372,9 @@ def test_subscription_counters_stay_synced_in_meta_stats() -> None:
     assert stats["matched_subscriptions"] == 1
     assert client_fresh.collection("subscriptions").count_calls == 0
 
+    # Unsubscribe hard-deletes the document and updates meta/stats
     db_fresh.unsubscribe_by_token(sub2["unsubscribe_token"])
+    assert sub2["id"] not in store["subscriptions"]
     stats_after = db_fresh.get_stats()
     assert stats_after["active_subscriptions"] == 1
     assert stats_after["matched_subscriptions"] == 1
@@ -379,24 +386,20 @@ def test_bot_sessions_cache_skips_redundant_reads_and_deletes() -> None:
     sessions_col = client.collection("bot_sessions")
 
     assert db.get_bot_session("123") is None
-    assert sessions_col.get_calls == 1
+    assert sessions_col.get_calls == 0
 
-    # Repeated read hits cache (0 extra gets)
-    assert db.get_bot_session("123") is None
-    assert sessions_col.get_calls == 1
-
-    # Clearing an already-None cached session skips Firestore delete
-    db.clear_bot_session("123")
-    assert sessions_col.delete_calls == 0
-
-    # Setting caches immediately and clearing once deletes once
+    # Setting, reading, and clearing stay strictly in memory (0 Firestore reads/writes/deletes)
     db.set_bot_session("123", "awaiting_search")
-    assert db.get_bot_session("123") is not None
-    assert sessions_col.get_calls == 1
+    sess = db.get_bot_session("123")
+    assert sess is not None and sess["state"] == "awaiting_search"
+    assert sessions_col.get_calls == 0
+    assert sessions_col.set_calls == 0
+    assert store.get("bot_sessions", {}) == {}
+
     db.clear_bot_session("123")
-    assert sessions_col.delete_calls == 1
-    db.clear_bot_session("123")
-    assert sessions_col.delete_calls == 1
+    assert db.get_bot_session("123") is None
+    assert sessions_col.delete_calls == 0
+    assert sessions_col.get_calls == 0
 
 
 def test_stale_cache_fallback_on_quota_and_retry_error() -> None:

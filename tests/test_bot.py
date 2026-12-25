@@ -394,3 +394,61 @@ async def test_bot_admin_forwarded_file_ingests_and_notifies(tmp_path: Path, mon
     assert "Matches: 1" in res.text
     assert any("ALEX MORGAN" in e["raw_name"] for e in db.search_entries(query="ALEX"))
     assert len(sent_dms) == 1 and sent_dms[0][0] == "5555"
+
+
+async def test_bot_search_min_length_and_action_rate_limits(tmp_path: Path) -> None:
+    from app.security import SlidingWindowLimiter
+
+    settings, db = _setup(tmp_path)
+    limiter = SlidingWindowLimiter()
+    chat = {"id": 7777}
+
+    # Short name (<3 chars) without ID is rejected
+    short = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": chat, "text": "/search AB"}}, limiter=limiter
+    )
+    assert short is not None and "at least 3 letters" in short.text.lower()
+
+    # Bot search cap: 10/min allowed, 11th blocked
+    for _ in range(9):
+        ok = await handle_bot_update_rich(
+            settings, db, {"message": {"chat": chat, "text": "/search ALEX"}}, limiter=limiter
+        )
+        assert ok is not None and "reached the limit" not in ok.text.lower()
+    blocked_search = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": chat, "text": "/search ALEX"}}, limiter=limiter
+    )
+    assert blocked_search is not None and "reached the limit" in blocked_search.text.lower()
+
+    # Bot /link cap: 5/min allowed, 6th blocked
+    link_chat = {"id": 7778}
+    for i in range(5):
+        r = await handle_bot_update_rich(
+            settings, db, {"message": {"chat": link_chat, "text": f"/link NOPE{i}A"}}, limiter=limiter
+        )
+        assert r is not None and "reached the limit" not in r.text.lower()
+    blocked_link = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": link_chat, "text": "/link NOPE9Z"}}, limiter=limiter
+    )
+    assert blocked_link is not None and "reached the limit" in blocked_link.text.lower()
+
+    # Bot /watch daily cap: 15/day allowed even when stopping between watches; 16th blocked
+    watch_chat = {"id": 7779}
+    for i in range(15):
+        w = await handle_bot_update_rich(
+            settings, db, {"message": {"chat": watch_chat, "text": f"/watch PERSON {i:02d}"}}, limiter=limiter
+        )
+        assert w is not None and "reached the limit" not in w.text.lower()
+        # /stop hard-deletes active rows so the 10-active cap is never hit, only the 15/day cap
+        await handle_bot_update_rich(settings, db, {"message": {"chat": watch_chat, "text": "/stop"}}, limiter=limiter)
+        with db.connect() as conn:
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM subscriptions WHERE bot_chat_id = ?", ("7779",)
+            ).fetchone()[0]
+        assert remaining == 0
+
+    blocked_watch = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": watch_chat, "text": "/watch EXTRA PERSON"}}, limiter=limiter
+    )
+    assert blocked_watch is not None and "reached the limit" in blocked_watch.text.lower()
+

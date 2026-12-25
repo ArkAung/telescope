@@ -6,7 +6,7 @@ Designed for Firestore free-tier daily read limits:
   searches read 1 document instead of scanning every post document.
 - ``meta/stats`` (including subscription counters and lastScan) and ``meta/ingest_state``
   keep cold-start ``/api/health`` and ``/api/ingest/state`` at 1 document read each.
-- ``bot_sessions`` are cached in memory and skip redundant deletes.
+- ``bot_sessions`` live in memory only (30m TTL, 0 Firestore reads/writes/deletes).
 - All calls use a fast-fail retry policy so ``429 ResourceExhausted`` never hangs for 60s.
 """
 
@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 import zlib
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google.api_core import exceptions as gexc
@@ -25,7 +26,7 @@ from google.api_core.retry import Retry, if_exception_type
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.utils import generate_bot_link_token, redact_id, utc_now_iso
+from app.utils import generate_bot_link_token, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ _COMPLETED_STATUSES = ("processed", "skipped_docs_only", "no_media")
 _SEARCH_INDEX_VERSION = 1
 _SEARCH_INDEX_MAX_BYTES = 900_000  # Safety margin under Firestore's 1 MiB document limit
 _BOT_SESSION_CACHE_MAX = 2000
+_BOT_SESSION_TTL_SECONDS = 1800
 
 _FAST_RETRY = Retry(
     predicate=if_exception_type(gexc.ServiceUnavailable, gexc.DeadlineExceeded),
@@ -827,6 +829,8 @@ class FirestoreDatabase:
             "createdAt": now,
             "matchedAt": None,
         }
+        if initial_status == "pending_link":
+            data["expiresAt"] = datetime.now(UTC) + timedelta(hours=48)
         self.subscriptions.document(sub_id).set(data, retry=_FAST_RETRY, timeout=10.0)
         if initial_status == "active":
             self._bump_subscription_counters(active_delta=1)
@@ -851,9 +855,13 @@ class FirestoreDatabase:
         updates: dict[str, Any] = {"botChatId": str(chat_id), "notifyChannel": "bot_dm"}
         if was_pending:
             updates["status"] = "active"
+            updates["expiresAt"] = firestore.DELETE_FIELD
         snap.reference.update(updates, retry=_FAST_RETRY, timeout=10.0)
-        data.update(updates)
+        data["botChatId"] = str(chat_id)
+        data["notifyChannel"] = "bot_dm"
         if was_pending:
+            data["status"] = "active"
+            data.pop("expiresAt", None)
             self._bump_subscription_counters(active_delta=1)
         return self._sub_to_dict(snap.id, data)
 
@@ -869,71 +877,50 @@ class FirestoreDatabase:
         query = self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
         count = 0
         for snap in query.stream(retry=_FAST_RETRY, timeout=10.0):
-            if (snap.to_dict() or {}).get("status") != "active":
-                continue
-            snap.reference.update({"status": "unsubscribed"}, retry=_FAST_RETRY, timeout=10.0)
-            count += 1
+            if (snap.to_dict() or {}).get("status") == "active":
+                count += 1
+            snap.reference.delete(retry=_FAST_RETRY, timeout=10.0)
         if count:
             self._bump_subscription_counters(active_delta=-count)
         return count
 
     def _cache_bot_session(self, key: str, value: dict[str, Any] | None) -> None:
+        if value is None:
+            self._bot_sessions_cache.pop(key, None)
+            return
         if key not in self._bot_sessions_cache and len(self._bot_sessions_cache) >= _BOT_SESSION_CACHE_MAX:
             oldest_key = next(iter(self._bot_sessions_cache))
             self._bot_sessions_cache.pop(oldest_key, None)
-        self._bot_sessions_cache[key] = value
+        self._bot_sessions_cache[key] = {**value, "_expires_mono": time.monotonic() + _BOT_SESSION_TTL_SECONDS}
 
     def get_bot_session(self, chat_id: str) -> dict[str, Any] | None:
         key = str(chat_id)
-        if key in self._bot_sessions_cache:
-            return self._bot_sessions_cache[key]
-        snap = self.bot_sessions.document(key).get(retry=_FAST_RETRY, timeout=5.0)
-        if not snap.exists:
-            self._cache_bot_session(key, None)
+        cached = self._bot_sessions_cache.get(key)
+        if not cached:
             return None
-        data = snap.to_dict() or {}
-        session = {
-            "chat_id": key,
-            "state": data.get("state"),
-            "pending_name": data.get("pendingName"),
-            "updated_at": data.get("updatedAt"),
+        expires = float(cached.get("_expires_mono") or 0.0)
+        if time.monotonic() >= expires:
+            self._bot_sessions_cache.pop(key, None)
+            return None
+        return {
+            "chat_id": cached.get("chat_id", key),
+            "state": cached.get("state"),
+            "pending_name": cached.get("pending_name"),
+            "updated_at": cached.get("updated_at"),
         }
-        self._cache_bot_session(key, session)
-        return session
 
     def set_bot_session(self, chat_id: str, state: str, pending_name: str | None = None) -> None:
         key = str(chat_id)
-        now = utc_now_iso()
         session = {
             "chat_id": key,
             "state": state,
             "pending_name": pending_name,
-            "updated_at": now,
+            "updated_at": utc_now_iso(),
         }
         self._cache_bot_session(key, session)
-        try:
-            self.bot_sessions.document(key).set(
-                {
-                    "chatId": key,
-                    "state": state,
-                    "pendingName": pending_name,
-                    "updatedAt": now,
-                },
-                retry=_FAST_RETRY,
-                timeout=5.0,
-            )
-        except Exception as exc:
-            logger.warning("Could not persist bot_session for %s: %s", redact_id(key), exc)
 
     def clear_bot_session(self, chat_id: str) -> None:
-        key = str(chat_id)
-        if key in self._bot_sessions_cache and self._bot_sessions_cache[key] is None:
-            return
-        self._cache_bot_session(key, None)
-        try:
-            self.bot_sessions.document(key).delete(retry=_FAST_RETRY, timeout=5.0)
-        except Exception as exc:
-            logger.warning("Could not clear bot_session for %s: %s", redact_id(key), exc)
+        self._bot_sessions_cache.pop(str(chat_id), None)
 
     def list_active_subscriptions(self) -> list[dict[str, Any]]:
         query = self.subscriptions.where(filter=FieldFilter("status", "==", "active"))
@@ -944,7 +931,11 @@ class FirestoreDatabase:
 
     def mark_subscription_matched(self, subscription_id: int | str) -> None:
         self.subscriptions.document(str(subscription_id)).update(
-            {"status": "matched", "matchedAt": utc_now_iso()},
+            {
+                "status": "matched",
+                "matchedAt": utc_now_iso(),
+                "expiresAt": datetime.now(UTC) + timedelta(days=30),
+            },
             retry=_FAST_RETRY,
             timeout=10.0,
         )
@@ -972,7 +963,7 @@ class FirestoreDatabase:
         snap = matches[0]
         data = snap.to_dict() or {}
         was_active = data.get("status") == "active"
-        snap.reference.update({"status": "unsubscribed"}, retry=_FAST_RETRY, timeout=10.0)
+        snap.reference.delete(retry=_FAST_RETRY, timeout=10.0)
         data["status"] = "unsubscribed"
         if was_active:
             self._bump_subscription_counters(active_delta=-1)
