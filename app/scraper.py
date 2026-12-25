@@ -33,6 +33,7 @@ class ScrapedPost:
     caption: str = ""
     context_caption: str = ""
     photo_urls: list[str] = field(default_factory=list)
+    photo_message_urls: list[str] = field(default_factory=list)
     document_titles: list[str] = field(default_factory=list)
 
 
@@ -77,6 +78,7 @@ def parse_feed_html(html: str, feed_url: str) -> tuple[list[ScrapedPost], str | 
 
         # Strictly extract attachment photo wraps (never profile/avatar images)
         photo_urls: list[str] = []
+        photo_message_urls: list[str] = []
         seen_urls: set[str] = set()
         for photo_wrap in msg.select('a[class*="photo_wrap"][style]'):
             style = photo_wrap.get("style", "")
@@ -86,6 +88,9 @@ def parse_feed_html(html: str, feed_url: str) -> tuple[list[ScrapedPost], str | 
                 if url not in seen_urls:
                     seen_urls.add(url)
                     photo_urls.append(url)
+                    href = photo_wrap.get("href")
+                    msg_url = urljoin(feed_url, href) if href else source_url
+                    photo_message_urls.append(msg_url)
 
         doc_titles = [
             el.get_text(strip=True)
@@ -101,6 +106,7 @@ def parse_feed_html(html: str, feed_url: str) -> tuple[list[ScrapedPost], str | 
                 posted_at=posted_at,
                 caption=caption,
                 photo_urls=photo_urls,
+                photo_message_urls=photo_message_urls,
                 document_titles=doc_titles,
             )
         )

@@ -1,14 +1,35 @@
-"""Server-side Google Cloud Firestore storage backend matching Database's interface."""
+"""Server-side Google Cloud Firestore storage backend matching Database's interface.
+
+Entries are embedded inside each ``posts/{postId}`` document (schemaVersion=2) so a
+full post ingest takes 1 write and a cold search load reads only ~100 post documents.
+"""
 
 from __future__ import annotations
 
 import secrets
+import time
 from typing import Any
 
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.utils import generate_bot_link_token, utc_now_iso
+from app.utils import generate_bot_link_token, matches_search_query, utc_now_iso
+
+_POST_SUMMARY_FIELDS = [
+    "postId",
+    "sourceName",
+    "sourceUrl",
+    "postedAt",
+    "caption",
+    "contextCaption",
+    "photoCount",
+    "docCount",
+    "status",
+    "scrapedAt",
+    "entryCount",
+    "docTypes",
+    "listDates",
+]
 
 
 class FirestoreDatabase:
@@ -19,16 +40,143 @@ class FirestoreDatabase:
         self.subscriptions = self.client.collection("subscriptions")
         self.notifications = self.client.collection("notifications")
         self.scan_runs = self.client.collection("scan_runs")
+        self._entries_cache: list[dict[str, Any]] | None = None
+        self._entries_cache_ts: float = 0.0
+        self._cache_ttl_sec: float = 300.0
 
-    # ── Posts & Images ──────────────────────────────────────────────────────
+    def _invalidate_cache(self) -> None:
+        self._entries_cache = None
+        self._entries_cache_ts = 0.0
+
+    # ── Posts & Images (embedded schemaVersion=2) ───────────────────────────
+
+    @staticmethod
+    def _compact_entry(e: dict[str, Any], list_date: str | None, doc_type: str) -> dict[str, Any]:
+        return {
+            "rowNumber": e.get("row_number"),
+            "rawName": e["raw_name"],
+            "normalizedName": e["normalized_name"],
+            "rawIdentifier": e.get("raw_identifier"),
+            "maskedIdentifier": e.get("masked_identifier"),
+            "fromCategory": e.get("from_category"),
+            "toCategory": e.get("to_category"),
+            "listDate": e.get("list_date") or list_date,
+            "listType": e.get("list_type") or doc_type,
+            "confidence": round(float(e.get("confidence", 0.0)), 4),
+        }
+
+    @staticmethod
+    def _flatten_post_entries(doc_id: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+        post_id = int(data.get("postId", doc_id))
+        source_name = data.get("sourceName", "")
+        post_source_url = data.get("sourceUrl", "")
+        posted_at = data.get("postedAt")
+        images = data.get("images") or {}
+        if not isinstance(images, dict):
+            return []
+
+        rows: list[dict[str, Any]] = []
+        for img_key in sorted(images.keys(), key=lambda k: int(k) if str(k).isdigit() else 9999):
+            img_meta = images.get(img_key) or {}
+            img_idx = int(img_key) if str(img_key).isdigit() else 0
+            raw_entries = img_meta.get("entries") or []
+            if not raw_entries:
+                continue
+            img_url = img_meta.get("imageUrl") or ""
+            msg_url = img_meta.get("messageUrl") or post_source_url
+            img_sha = img_meta.get("imageSha256")
+            img_date = img_meta.get("listDate")
+            img_type = img_meta.get("docType") or "unknown"
+            for idx, item in enumerate(raw_entries):
+                rows.append({
+                    "id": f"{post_id}_{img_idx}_{idx}",
+                    "post_id": post_id,
+                    "image_index": img_idx,
+                    "row_number": item.get("rowNumber"),
+                    "raw_name": item.get("rawName", ""),
+                    "normalized_name": item.get("normalizedName", ""),
+                    "raw_identifier": item.get("rawIdentifier"),
+                    "masked_identifier": item.get("maskedIdentifier"),
+                    "from_category": item.get("fromCategory"),
+                    "to_category": item.get("toCategory"),
+                    "list_date": item.get("listDate") or img_date,
+                    "list_type": item.get("listType") or img_type,
+                    "source_name": source_name,
+                    "source_url": msg_url,
+                    "image_url": img_url,
+                    "image_sha256": img_sha,
+                    "posted_at": posted_at,
+                    "confidence": float(item.get("confidence", 0.0)),
+                })
+        return rows
+
+    def _load_all_entries(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._entries_cache is not None and (now - self._entries_cache_ts) < self._cache_ttl_sec:
+            return self._entries_cache
+
+        all_entries: list[dict[str, Any]] = []
+        for snap in self.posts.stream():
+            all_entries.extend(self._flatten_post_entries(snap.id, snap.to_dict() or {}))
+
+        all_entries.sort(
+            key=lambda r: (
+                -r["post_id"],
+                r["image_index"],
+                r["row_number"] if r["row_number"] is not None else 9999,
+            )
+        )
+        self._entries_cache = all_entries
+        self._entries_cache_ts = now
+        return all_entries
 
     def get_processed_post_ids(self) -> set[int]:
         ids: set[int] = set()
-        for doc in self.posts.select(["postId", "status"]).stream():
+        for doc in self.posts.select(["postId", "status", "schemaVersion"]).stream():
             data = doc.to_dict() or {}
-            if data.get("status") in ("processed", "skipped_docs_only", "no_media"):
+            if data.get("status") in ("processed", "skipped_docs_only", "no_media") and int(
+                data.get("schemaVersion", 1)
+            ) >= 2:
                 ids.add(int(data.get("postId", doc.id)))
         return ids
+
+    def get_processed_image_hashes(self) -> set[str]:
+        hashes: set[str] = set()
+        for doc in self.posts.select(["imageHashes"]).stream():
+            data = doc.to_dict() or {}
+            for h in data.get("imageHashes") or []:
+                if h:
+                    hashes.add(str(h))
+        return hashes
+
+    def get_ingest_state(self) -> dict[str, Any]:
+        processed_ids: set[int] = set()
+        all_post_ids: list[int] = []
+        image_hashes: set[str] = set()
+        entries_count = 0
+
+        for doc in self.posts.select(["postId", "status", "schemaVersion", "imageHashes", "entryCount"]).stream():
+            data = doc.to_dict() or {}
+            pid = int(data.get("postId", doc.id))
+            all_post_ids.append(pid)
+            entries_count += int(data.get("entryCount", 0))
+            if data.get("status") in ("processed", "skipped_docs_only", "no_media") and int(
+                data.get("schemaVersion", 1)
+            ) >= 2:
+                processed_ids.add(pid)
+            for h in data.get("imageHashes") or []:
+                if h:
+                    image_hashes.add(str(h))
+
+        sorted_ids = sorted(processed_ids)
+        return {
+            "processed_post_ids": sorted_ids,
+            "processed_image_hashes": sorted(image_hashes),
+            "highest_post_id": max(sorted_ids) if sorted_ids else None,
+            "lowest_post_id": min(sorted_ids) if sorted_ids else None,
+            "posts_count": len(all_post_ids),
+            "entries_count": entries_count,
+        }
 
     def upsert_post(
         self,
@@ -53,10 +201,83 @@ class FirestoreDatabase:
                 "photoCount": int(photo_count),
                 "docCount": int(doc_count),
                 "status": status,
+                "schemaVersion": 2,
                 "scrapedAt": utc_now_iso(),
             },
             merge=True,
         )
+        self._invalidate_cache()
+
+    def save_post_bundle(
+        self,
+        post: dict[str, Any],
+        images: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist a post and all of its images/entries in a single Firestore document write."""
+        now = utc_now_iso()
+        post_id = int(post["post_id"])
+        source_name = post.get("source_name") or "feed"
+        source_url = post.get("source_url") or ""
+        posted_at = post.get("posted_at")
+        status = post.get("status") or ("processed" if images else "no_media")
+
+        images_meta: dict[str, dict[str, Any]] = {}
+        image_hashes: set[str] = set()
+        total_entries = 0
+        doc_types_set: set[str] = set()
+        list_dates_set: set[str] = set()
+
+        for img in images:
+            img_idx = int(img.get("image_index", 0))
+            doc_type = img.get("doc_type") or "non_list"
+            list_date = img.get("list_date")
+            img_sha = img.get("image_sha256")
+            raw_entries = img.get("entries") or []
+            compact = [self._compact_entry(e, list_date=list_date, doc_type=doc_type) for e in raw_entries]
+
+            images_meta[str(img_idx)] = {
+                "imageUrl": img.get("image_url") or "",
+                "messageUrl": img.get("message_url") or source_url,
+                "imageSha256": img_sha,
+                "docType": doc_type,
+                "listDate": list_date,
+                "rowCount": len(compact),
+                "ocrEngine": img.get("ocr_engine") or "external",
+                "processedAt": now,
+                "entries": compact,
+            }
+            total_entries += len(compact)
+            if doc_type and doc_type not in ("non_list", "duplicate_skipped"):
+                doc_types_set.add(doc_type)
+            if list_date:
+                list_dates_set.add(list_date)
+            for item in compact:
+                if item.get("listDate"):
+                    list_dates_set.add(item["listDate"])
+            if img_sha:
+                image_hashes.add(str(img_sha))
+
+        doc_data = {
+            "postId": post_id,
+            "sourceName": source_name,
+            "sourceUrl": source_url,
+            "postedAt": posted_at,
+            "caption": post.get("caption") or "",
+            "contextCaption": post.get("context_caption") or "",
+            "photoCount": int(post.get("photo_count", len(images))),
+            "docCount": int(post.get("doc_count", 0)),
+            "status": status,
+            "schemaVersion": 2,
+            "scrapedAt": now,
+            "images": images_meta,
+            "imageHashes": sorted(image_hashes),
+            "entryCount": total_entries,
+            "docTypes": sorted(doc_types_set),
+            "listDates": sorted(list_dates_set),
+        }
+        self.posts.document(str(post_id)).set(doc_data)
+        self._invalidate_cache()
+        return self._flatten_post_entries(str(post_id), doc_data)
 
     def replace_post_image_entries(
         self,
@@ -67,99 +288,61 @@ class FirestoreDatabase:
         list_date: str | None,
         ocr_engine: str,
         entries: list[dict[str, Any]],
+        image_sha256: str | None = None,
+        message_url: str | None = None,
     ) -> list[dict[str, Any]]:
         now = utc_now_iso()
         post_ref = self.posts.document(str(post_id))
         post_snap = post_ref.get()
         post_data = post_snap.to_dict() if post_snap.exists else {}
-        source_name = post_data.get("sourceName", "")
         source_url = post_data.get("sourceUrl", "")
-        posted_at = post_data.get("postedAt")
 
-        # Delete previous entries for this (post_id, image_index)
-        # Query by single field to avoid requiring a composite index.
-        existing_query = self.entries.where(filter=FieldFilter("postId", "==", int(post_id)))
-        batch = self.client.batch()
-        ops = 0
-        for snap in existing_query.stream():
-            if int((snap.to_dict() or {}).get("imageIndex", -1)) != int(image_index):
-                continue
-            batch.delete(snap.reference)
-            ops += 1
-            if ops >= 400:
-                batch.commit()
-                batch = self.client.batch()
-                ops = 0
-        if ops > 0:
-            batch.commit()
-
-        # Batch-write new entries
-        stored: list[dict[str, Any]] = []
-        batch = self.client.batch()
-        ops = 0
-        for idx, e in enumerate(entries):
-            doc_id = f"{post_id}_{image_index}_{idx}"
-            entry_doc = {
-                "postId": int(post_id),
-                "imageIndex": int(image_index),
-                "rowNumber": e.get("row_number"),
-                "rawName": e["raw_name"],
-                "normalizedName": e["normalized_name"],
-                "rawIdentifier": e.get("raw_identifier"),
-                "maskedIdentifier": e.get("masked_identifier"),
-                "fromCategory": e.get("from_category"),
-                "toCategory": e.get("to_category"),
-                "listDate": e.get("list_date") or list_date,
-                "listType": e.get("list_type") or doc_type,
-                "sourceName": source_name,
-                "sourceUrl": source_url,
-                "imageUrl": image_url,
-                "postedAt": posted_at,
-                "confidence": float(e.get("confidence", 0.0)),
-                "createdAt": now,
-            }
-            batch.set(self.entries.document(doc_id), entry_doc)
-            ops += 1
-            if ops >= 400:
-                batch.commit()
-                batch = self.client.batch()
-                ops = 0
-
-            row = dict(e)
-            row["id"] = doc_id
-            row["post_id"] = int(post_id)
-            row["image_index"] = int(image_index)
-            row["source_name"] = source_name
-            row["source_url"] = source_url
-            row["image_url"] = image_url
-            row["posted_at"] = posted_at
-            stored.append(row)
-        if ops > 0:
-            batch.commit()
-
-        # Update summary fields on parent post document for fast list_recent_posts queries
+        compact = [self._compact_entry(e, list_date=list_date, doc_type=doc_type) for e in entries]
         images_meta = dict(post_data.get("images") or {})
         images_meta[str(image_index)] = {
             "imageUrl": image_url,
+            "messageUrl": message_url or source_url,
+            "imageSha256": image_sha256,
             "docType": doc_type,
             "listDate": list_date,
-            "rowCount": len(entries),
+            "rowCount": len(compact),
             "ocrEngine": ocr_engine,
             "processedAt": now,
+            "entries": compact,
         }
+
         total_entries = sum(int(v.get("rowCount", 0)) for v in images_meta.values())
-        doc_types = sorted({v["docType"] for v in images_meta.values() if v.get("docType") and v["docType"] != "non_list"})
-        list_dates = sorted({v["listDate"] for v in images_meta.values() if v.get("listDate")})
-        post_ref.set(
-            {
-                "images": images_meta,
-                "entryCount": total_entries,
-                "docTypes": doc_types,
-                "listDates": list_dates,
-            },
-            merge=True,
-        )
-        return stored
+        doc_types = sorted({
+            v["docType"]
+            for v in images_meta.values()
+            if v.get("docType") and v["docType"] not in ("non_list", "duplicate_skipped")
+        })
+        list_dates_set: set[str] = set()
+        image_hashes: set[str] = set()
+        for v in images_meta.values():
+            if v.get("listDate"):
+                list_dates_set.add(v["listDate"])
+            for item in v.get("entries") or []:
+                if item.get("listDate"):
+                    list_dates_set.add(item["listDate"])
+            if v.get("imageSha256"):
+                image_hashes.add(str(v["imageSha256"]))
+
+        updated_fields = {
+            "schemaVersion": 2,
+            "images": images_meta,
+            "imageHashes": sorted(image_hashes),
+            "entryCount": total_entries,
+            "docTypes": doc_types,
+            "listDates": sorted(list_dates_set),
+        }
+        post_ref.set(updated_fields, merge=True)
+        self._invalidate_cache()
+
+        merged = dict(post_data)
+        merged["postId"] = int(post_id)
+        merged["images"] = {str(image_index): images_meta[str(image_index)]}
+        return self._flatten_post_entries(str(post_id), merged)
 
     @staticmethod
     def _post_to_dict(doc_id: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -177,28 +360,6 @@ class FirestoreDatabase:
             "entry_count": int(data.get("entryCount", 0)),
             "doc_types": list(data.get("docTypes") or []),
             "list_dates": list(data.get("listDates") or []),
-        }
-
-    @staticmethod
-    def _entry_to_dict(doc_id: str, data: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "id": doc_id,
-            "post_id": int(data.get("postId", 0)),
-            "image_index": int(data.get("imageIndex", 0)),
-            "row_number": data.get("rowNumber"),
-            "raw_name": data.get("rawName", ""),
-            "normalized_name": data.get("normalizedName", ""),
-            "raw_identifier": data.get("rawIdentifier"),
-            "masked_identifier": data.get("maskedIdentifier"),
-            "from_category": data.get("fromCategory"),
-            "to_category": data.get("toCategory"),
-            "list_date": data.get("listDate"),
-            "list_type": data.get("listType", "unknown"),
-            "source_name": data.get("sourceName", ""),
-            "source_url": data.get("sourceUrl", ""),
-            "image_url": data.get("imageUrl"),
-            "posted_at": data.get("postedAt"),
-            "confidence": float(data.get("confidence", 0.0)),
         }
 
     @staticmethod
@@ -220,13 +381,15 @@ class FirestoreDatabase:
         }
 
     def list_recent_posts(self, limit: int = 20) -> list[dict[str, Any]]:
-        query = self.posts.order_by("postId", direction=firestore.Query.DESCENDING).limit(limit)
+        query = (
+            self.posts.select(_POST_SUMMARY_FIELDS)
+            .order_by("postId", direction=firestore.Query.DESCENDING)
+            .limit(limit)
+        )
         return [self._post_to_dict(doc.id, doc.to_dict() or {}) for doc in query.stream()]
 
     def list_entries(self, limit: int = 5000) -> list[dict[str, Any]]:
-        docs = [self._entry_to_dict(d.id, d.to_dict() or {}) for d in self.entries.limit(limit).stream()]
-        docs.sort(key=lambda r: (-r["post_id"], r["image_index"], r["row_number"] if r["row_number"] is not None else 9999))
-        return docs
+        return self._load_all_entries()[:limit]
 
     def search_entries(
         self,
@@ -234,23 +397,12 @@ class FirestoreDatabase:
         masked_identifier: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        base_query: Any = self.entries
+        candidates = self._load_all_entries()
         if masked_identifier:
-            base_query = base_query.where(
-                filter=FieldFilter("maskedIdentifier", "==", masked_identifier.upper().strip())
-            )
-        candidates = [self._entry_to_dict(d.id, d.to_dict() or {}) for d in base_query.limit(5000).stream()]
+            target = masked_identifier.upper().strip()
+            candidates = [c for c in candidates if (c.get("masked_identifier") or "").upper() == target]
         if query:
-            q_norm = " ".join(query.upper().split())
-            q_compact = q_norm.replace(" ", "")
-            candidates = [
-                c
-                for c in candidates
-                if q_norm in c["normalized_name"] or q_compact in c["normalized_name"].replace(" ", "")
-            ]
-        candidates.sort(
-            key=lambda r: (-r["post_id"], r["image_index"], r["row_number"] if r["row_number"] is not None else 9999)
-        )
+            candidates = [c for c in candidates if matches_search_query(query, c.get("normalized_name", ""))]
         return candidates[:limit]
 
     # ── Subscriptions & Notifications ───────────────────────────────────────
@@ -409,8 +561,12 @@ class FirestoreDatabase:
         )
 
     def get_stats(self) -> dict[str, Any]:
-        posts_count = int(self.posts.count().get()[0][0].value)
-        entries_count = int(self.entries.count().get()[0][0].value)
+        posts_count = 0
+        entries_count = 0
+        for snap in self.posts.select(["entryCount"]).stream():
+            posts_count += 1
+            entries_count += int((snap.to_dict() or {}).get("entryCount", 0))
+
         active_subs = int(
             self.subscriptions.where(filter=FieldFilter("status", "==", "active")).count().get()[0][0].value
         )

@@ -53,6 +53,8 @@ class ScanRequest(BaseModel):
 class IngestImagePayload(BaseModel):
     image_index: int = Field(default=0, ge=0)
     image_url: str = ""
+    image_sha256: str | None = None
+    message_url: str | None = None
     doc_type: str = "non_list"
     list_date: str | None = None
     ocr_engine: str = "external"
@@ -74,6 +76,7 @@ class IngestPostPayload(BaseModel):
 
 class IngestRequest(BaseModel):
     posts: list[IngestPostPayload] = Field(default_factory=list)
+    notify: bool = True
 
 
 def _build_bot_deep_link(cfg: Settings, link_token: str | None) -> str | None:
@@ -287,6 +290,16 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             }
         return {"ok": True, "reply": reply}
 
+    @app.get("/api/ingest/state")
+    async def ingest_state(
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        return db_.get_ingest_state()
+
     @app.post("/api/ingest")
     async def ingest(
         payload: IngestRequest,
@@ -296,7 +309,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     ) -> dict[str, Any]:
         if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
-        return await ingest_posts(cfg_, db_, [p.model_dump() for p in payload.posts])
+        return await ingest_posts(
+            cfg_,
+            db_,
+            [p.model_dump() for p in payload.posts],
+            notify=payload.notify,
+        )
 
     @app.post("/api/scan")
     async def trigger_scan(

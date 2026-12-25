@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -16,6 +18,11 @@ import httpx
 from app.matcher import normalize_identifier, normalize_name
 
 logger = logging.getLogger(__name__)
+
+
+def compute_image_sha256(image_bytes: bytes) -> str:
+    """Return the hex SHA-256 digest for image deduplication and hash caching."""
+    return hashlib.sha256(image_bytes).hexdigest()
 
 # Lazily initialized RapidOCR singleton
 _rapid_ocr_instance: Any = None
@@ -575,9 +582,26 @@ async def extract_with_gemini(image_bytes: bytes, api_key: str, model: str = "ge
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
     }
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        data: dict[str, Any] = {}
+        for attempt in range(3):
+            resp = await client.post(url, json=payload)
+            if resp.status_code in (429, 503) and attempt < 2:
+                retry_after = resp.headers.get("Retry-After", "").strip()
+                if retry_after.isdigit():
+                    delay = min(15.0, float(retry_after))
+                else:
+                    delay = min(15.0, 2.0 * (2 ** attempt))
+                logger.warning(
+                    "Gemini OCR HTTP %d on attempt %d, retrying in %.1fs",
+                    resp.status_code,
+                    attempt + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            break
 
     text = data["candidates"][0]["content"]["parts"][0]["text"]
     parsed = json.loads(text)

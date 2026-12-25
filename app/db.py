@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from app.utils import generate_bot_link_token, utc_now_iso
+from app.utils import generate_bot_link_token, matches_search_query, utc_now_iso
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS post_images (
     post_id INTEGER NOT NULL,
     image_index INTEGER NOT NULL,
     image_url TEXT NOT NULL,
+    image_sha256 TEXT,
+    message_url TEXT,
     doc_type TEXT NOT NULL DEFAULT 'non_list',
     list_date TEXT,
     row_count INTEGER DEFAULT 0,
@@ -131,7 +133,7 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Lightweight forward-only migration for existing local SQLite databases
+            # Lightweight forward-only migrations for existing local SQLite databases
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
             if "notify_channel" not in cols:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN notify_channel TEXT NOT NULL DEFAULT 'email'")
@@ -139,6 +141,11 @@ class Database:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_chat_id TEXT")
             if "bot_link_token" not in cols:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_link_token TEXT")
+            img_cols = {r["name"] for r in conn.execute("PRAGMA table_info(post_images)").fetchall()}
+            if "image_sha256" not in img_cols:
+                conn.execute("ALTER TABLE post_images ADD COLUMN image_sha256 TEXT")
+            if "message_url" not in img_cols:
+                conn.execute("ALTER TABLE post_images ADD COLUMN message_url TEXT")
 
     # ── Posts & Images ──────────────────────────────────────────────────────
 
@@ -148,6 +155,34 @@ class Database:
                 "SELECT id FROM posts WHERE status IN ('processed', 'skipped_docs_only', 'no_media')"
             ).fetchall()
             return {int(r["id"]) for r in rows}
+
+    def get_processed_image_hashes(self) -> set[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT image_sha256 FROM post_images WHERE image_sha256 IS NOT NULL AND image_sha256 != ''"
+            ).fetchall()
+            return {str(r["image_sha256"]) for r in rows}
+
+    def get_ingest_state(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            post_rows = conn.execute(
+                "SELECT id FROM posts WHERE status IN ('processed', 'skipped_docs_only', 'no_media') ORDER BY id ASC"
+            ).fetchall()
+            processed_ids = [int(r["id"]) for r in post_rows]
+            hash_rows = conn.execute(
+                "SELECT DISTINCT image_sha256 FROM post_images WHERE image_sha256 IS NOT NULL AND image_sha256 != ''"
+            ).fetchall()
+            processed_hashes = sorted(str(r["image_sha256"]) for r in hash_rows)
+            posts_count = int(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0])
+            entries_count = int(conn.execute("SELECT COUNT(*) FROM extracted_entries").fetchone()[0])
+            return {
+                "processed_post_ids": processed_ids,
+                "processed_image_hashes": processed_hashes,
+                "highest_post_id": processed_ids[-1] if processed_ids else None,
+                "lowest_post_id": processed_ids[0] if processed_ids else None,
+                "posts_count": posts_count,
+                "entries_count": entries_count,
+            }
 
     def upsert_post(
         self,
@@ -203,6 +238,8 @@ class Database:
         list_date: str | None,
         ocr_engine: str,
         entries: list[dict[str, Any]],
+        image_sha256: str | None = None,
+        message_url: str | None = None,
     ) -> list[dict[str, Any]]:
         """Persist OCR result for a single image idempotently and return stored entry rows."""
         now = utc_now_iso()
@@ -210,10 +247,15 @@ class Database:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO post_images (post_id, image_index, image_url, doc_type, list_date, row_count, ocr_engine, processed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO post_images (
+                    post_id, image_index, image_url, image_sha256, message_url,
+                    doc_type, list_date, row_count, ocr_engine, processed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(post_id, image_index) DO UPDATE SET
                     image_url = excluded.image_url,
+                    image_sha256 = excluded.image_sha256,
+                    message_url = excluded.message_url,
                     doc_type = excluded.doc_type,
                     list_date = excluded.list_date,
                     row_count = excluded.row_count,
@@ -224,6 +266,8 @@ class Database:
                     post_id,
                     image_index,
                     image_url,
+                    image_sha256,
+                    message_url,
                     doc_type,
                     list_date,
                     len(entries),
@@ -266,6 +310,9 @@ class Database:
                 row["post_id"] = post_id
                 row["image_index"] = image_index
                 row["image_url"] = image_url
+                row["image_sha256"] = image_sha256
+                if message_url:
+                    row["source_url"] = message_url
                 stored.append(row)
         return stored
 
@@ -285,7 +332,7 @@ class Database:
                     p.status,
                     p.scraped_at,
                     COALESCE(SUM(pi.row_count), 0) AS entry_count,
-                    GROUP_CONCAT(DISTINCT CASE WHEN pi.doc_type != 'non_list' THEN pi.doc_type END) AS doc_types,
+                    GROUP_CONCAT(DISTINCT CASE WHEN pi.doc_type NOT IN ('non_list', 'duplicate_skipped') THEN pi.doc_type END) AS doc_types,
                     GROUP_CONCAT(DISTINCT pi.list_date) AS list_dates
                 FROM posts p
                 LEFT JOIN post_images pi ON pi.post_id = p.id
@@ -307,7 +354,13 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT e.*, p.source_name, p.source_url, p.posted_at, pi.image_url
+                SELECT
+                    e.*,
+                    p.source_name,
+                    COALESCE(NULLIF(pi.message_url, ''), p.source_url) AS source_url,
+                    p.posted_at,
+                    pi.image_url,
+                    pi.image_sha256
                 FROM extracted_entries e
                 JOIN posts p ON p.id = e.post_id
                 LEFT JOIN post_images pi ON pi.post_id = e.post_id AND pi.image_index = e.image_index
@@ -326,11 +379,6 @@ class Database:
     ) -> list[dict[str, Any]]:
         conditions = []
         params: list[Any] = []
-        if query:
-            q_norm = " ".join(query.upper().split())
-            conditions.append("(e.normalized_name LIKE ? OR REPLACE(e.normalized_name, ' ', '') LIKE ?)")
-            params.append(f"%{q_norm}%")
-            params.append(f"%{q_norm.replace(' ', '')}%")
         if masked_identifier:
             mi = masked_identifier.upper().strip()
             conditions.append("e.masked_identifier = ?")
@@ -345,7 +393,11 @@ class Database:
                     e.raw_name, e.normalized_name, e.masked_identifier,
                     e.from_category, e.to_category, e.list_date,
                     e.list_type, e.confidence,
-                    p.source_name, p.source_url, p.posted_at, pi.image_url
+                    p.source_name,
+                    COALESCE(NULLIF(pi.message_url, ''), p.source_url) AS source_url,
+                    p.posted_at,
+                    pi.image_url,
+                    pi.image_sha256
                 FROM extracted_entries e
                 JOIN posts p ON p.id = e.post_id
                 LEFT JOIN post_images pi ON pi.post_id = e.post_id AND pi.image_index = e.image_index
@@ -353,9 +405,17 @@ class Database:
                 ORDER BY e.post_id DESC, e.image_index ASC, COALESCE(e.row_number, 9999) ASC
                 LIMIT ?
                 """,
-                (*params, limit),
+                (*params, 20000),
             ).fetchall()
-            return [dict(r) for r in rows]
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if query and not matches_search_query(query, d.get("normalized_name", "")):
+                continue
+            matched.append(d)
+            if len(matched) >= limit:
+                break
+        return matched
 
     # ── Subscriptions & Notifications ───────────────────────────────────────
 

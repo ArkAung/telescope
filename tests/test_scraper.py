@@ -34,9 +34,9 @@ SAMPLE_HTML = """
           <img src="https://cdn.example.com/avatar-should-be-ignored.jpg" />
         </i>
       </div>
-      <a class="widget_message_photo_wrap" style="background-image:url('https://cdn.example.com/page1.jpg')"></a>
-      <a class="widget_message_photo_wrap" style="background-image:url('https://cdn.example.com/page2.jpg')"></a>
-      <a class="widget_message_photo_wrap" style="background-image:url('https://cdn.example.com/page1.jpg')"></a>
+      <a class="widget_message_photo_wrap" href="https://example.com/posts/102?single" style="background-image:url('https://cdn.example.com/page1.jpg')"></a>
+      <a class="widget_message_photo_wrap" href="https://example.com/posts/104?single" style="background-image:url('https://cdn.example.com/page2.jpg')"></a>
+      <a class="widget_message_photo_wrap" href="https://example.com/posts/102?single" style="background-image:url('https://cdn.example.com/page1.jpg')"></a>
       <div class="widget_message_footer">
         <a class="widget_message_date" href="https://example.com/posts/102">
           <time datetime="2026-12-24T10:00:10+00:00"></time>
@@ -77,6 +77,10 @@ def test_parse_feed_html_extracts_photos_docs_and_prev_link() -> None:
     assert p102.photo_urls == [
         "https://cdn.example.com/page1.jpg",
         "https://cdn.example.com/page2.jpg",
+    ]
+    assert p102.photo_message_urls == [
+        "https://example.com/posts/102?single",
+        "https://example.com/posts/104?single",
     ]
     assert p102.source_url == "https://example.com/posts/102"
 

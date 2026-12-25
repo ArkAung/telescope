@@ -1,4 +1,4 @@
-"""CLI helper to run a single Telescope scan cycle locally or push results to /api/ingest."""
+"""CLI helper to run a single scan cycle locally or batch-ingest history to /api/ingest."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.bot import send_bot_dm
 from app.config import get_settings
 from app.db import Database
-from app.ocr import extract_entries_from_image
+from app.ocr import compute_image_sha256, extract_entries_from_image, extract_with_rapidocr
 from app.pipeline import run_scan
 from app.scraper import download_image, fetch_recent_posts
+
+
+def _ocr_image_bytes_rapidocr(image_bytes: bytes) -> dict[str, Any]:
+    """Top-level picklable worker function for parallel RapidOCR execution."""
+    res = extract_with_rapidocr(image_bytes)
+    return {
+        "doc_type": res.doc_type,
+        "list_date": res.list_date,
+        "ocr_engine": res.ocr_engine,
+        "entries": [e.to_dict() for e in res.entries],
+    }
+
+
+async def _fetch_ingest_state(
+    client: httpx.AsyncClient,
+    ingest_url: str,
+    headers: dict[str, str],
+) -> tuple[set[int], set[str]]:
+    resp = await client.get(f"{ingest_url.rstrip('/')}/api/ingest/state", headers=headers)
+    if resp.status_code == 404:
+        return set(), set()
+    resp.raise_for_status()
+    data = resp.json()
+    post_ids = {int(pid) for pid in data.get("processed_post_ids") or []}
+    img_hashes = {str(h) for h in data.get("processed_image_hashes") or [] if h}
+    return post_ids, img_hashes
+
+
+async def _download_with_limit(sem: asyncio.Semaphore, url: str) -> tuple[bytes | None, str | None]:
+    async with sem:
+        try:
+            data = await download_image(url)
+            return data, None
+        except Exception as exc:
+            return None, str(exc)
 
 
 async def _scan_and_ingest(
@@ -26,93 +62,248 @@ async def _scan_and_ingest(
     ingest_url: str,
     admin_key: str | None,
     pages: int,
+    batch_size: int = 3,
+    workers: int = 4,
+    backfill: bool = False,
+    force: bool = False,
+    provider_override: str | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
-    posts = await fetch_recent_posts(feed_url=feed_url, max_pages=pages)
-    payload_posts: list[dict[str, Any]] = []
-
-    for post in posts:
-        if not post.photo_urls:
-            payload_posts.append({
-                "post_id": post.post_id,
-                "source_name": post.source_name,
-                "source_url": post.source_url,
-                "posted_at": post.posted_at,
-                "caption": post.caption,
-                "context_caption": post.context_caption,
-                "photo_count": 0,
-                "doc_count": len(post.document_titles),
-                "status": "skipped_docs_only" if post.document_titles else "no_media",
-                "images": [],
-            })
-            continue
-
-        images_out: list[dict[str, Any]] = []
-        for idx, img_url in enumerate(post.photo_urls):
-            img_bytes = await download_image(img_url)
-            ocr_res = await extract_entries_from_image(
-                img_bytes,
-                provider=settings.effective_ocr_provider,
-                gemini_api_key=settings.gemini_api_key,
-                gemini_model=settings.gemini_model,
-            )
-            images_out.append({
-                "image_index": idx,
-                "image_url": img_url,
-                "doc_type": ocr_res.doc_type,
-                "list_date": ocr_res.list_date,
-                "ocr_engine": ocr_res.ocr_engine,
-                "entries": [e.to_dict() for e in ocr_res.entries],
-            })
-
-        payload_posts.append({
-            "post_id": post.post_id,
-            "source_name": post.source_name,
-            "source_url": post.source_url,
-            "posted_at": post.posted_at,
-            "caption": post.caption,
-            "context_caption": post.context_caption,
-            "photo_count": len(post.photo_urls),
-            "doc_count": len(post.document_titles),
-            "status": "processed",
-            "images": images_out,
-        })
+    provider = provider_override or settings.effective_ocr_provider
+    if provider == "gemini" and not settings.gemini_api_key:
+        raise SystemExit("GEMINI_API_KEY is required when using --provider gemini.")
 
     headers = {"Content-Type": "application/json"}
     if admin_key:
         headers["X-Admin-Key"] = admin_key
 
     async with httpx.AsyncClient(timeout=180.0) as client:
-        resp = await client.post(
-            f"{ingest_url.rstrip('/')}/api/ingest",
-            headers=headers,
-            json={"posts": payload_posts},
+        if force:
+            processed_ids: set[int] = set()
+            known_hashes: set[str] = set()
+        else:
+            processed_ids, known_hashes = await _fetch_ingest_state(client, ingest_url, headers)
+            print(
+                f"Resume state: {len(processed_ids)} posts done, {len(known_hashes)} image hashes cached",
+                flush=True,
+            )
+
+        posts = await fetch_recent_posts(
+            feed_url=feed_url,
+            max_pages=pages,
+            stop_at_ids=None if (backfill or force) else processed_ids,
         )
-        resp.raise_for_status()
-        result = resp.json()
+        pending_posts = [p for p in posts if force or p.post_id not in processed_ids]
+        print(
+            f"Fetched {len(posts)} posts from feed; {len(pending_posts)} posts pending ingest (provider={provider})",
+            flush=True,
+        )
+        if not pending_posts:
+            return {
+                "status": "up_to_date",
+                "posts_ingested": 0,
+                "images_ingested": 0,
+                "images_skipped_hash": 0,
+                "entries_ingested": 0,
+                "matches_found": 0,
+                "errors": 0,
+            }
 
-    # Deliver Bot DM matches directly from this worker when server has no bot token mounted
-    for m in result.get("matches") or []:
-        if (
-            m.get("notify_channel") == "bot_dm"
-            and m.get("notification_status") == "logged_only"
-            and m.get("bot_chat_id")
-            and m.get("dm_text")
-        ):
-            await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
+        sem = asyncio.Semaphore(6)
+        totals = {
+            "status": "completed",
+            "posts_ingested": 0,
+            "images_ingested": 0,
+            "images_skipped_hash": 0,
+            "entries_ingested": 0,
+            "matches_found": 0,
+            "errors": 0,
+        }
+        loop = asyncio.get_running_loop()
+        executor: ProcessPoolExecutor | None = (
+            ProcessPoolExecutor(max_workers=max(1, workers)) if provider == "rapidocr" else None
+        )
+        try:
+            total_batches = (len(pending_posts) + batch_size - 1) // batch_size
+            for batch_idx in range(total_batches):
+                batch_posts = pending_posts[batch_idx * batch_size : (batch_idx + 1) * batch_size]
+                batch_payload: list[dict[str, Any]] = []
+                batch_skipped_hashes = 0
+                batch_errors = 0
 
-    return result
+                # Download all images in this batch concurrently
+                download_tasks: list[tuple[int, int, str, str, asyncio.Task[tuple[bytes | None, str | None]]]] = []
+                for p in batch_posts:
+                    for idx, img_url in enumerate(p.photo_urls):
+                        msg_url = (
+                            p.photo_message_urls[idx]
+                            if idx < len(p.photo_message_urls)
+                            else p.source_url
+                        )
+                        task = asyncio.create_task(_download_with_limit(sem, img_url))
+                        download_tasks.append((p.post_id, idx, img_url, msg_url, task))
+
+                downloaded: dict[tuple[int, int], tuple[str, str, bytes | None, str | None]] = {}
+                for post_id, idx, img_url, msg_url, task in download_tasks:
+                    img_bytes, err = await task
+                    downloaded[(post_id, idx)] = (img_url, msg_url, img_bytes, err)
+
+                # Separate duplicate hashes vs images requiring OCR
+                post_image_records: dict[int, list[dict[str, Any]]] = {p.post_id: [] for p in batch_posts}
+                post_ok: dict[int, bool] = {p.post_id: True for p in batch_posts}
+                ocr_jobs: list[tuple[int, int, str, str, str, bytes]] = []
+                batch_seen_hashes: set[str] = set()
+
+                for p in batch_posts:
+                    for idx in range(len(p.photo_urls)):
+                        img_url, msg_url, img_bytes, err = downloaded[(p.post_id, idx)]
+                        if err or img_bytes is None:
+                            print(f"  [WARN] post {p.post_id} img {idx} download failed: {err}", flush=True)
+                            post_ok[p.post_id] = False
+                            batch_errors += 1
+                            continue
+                        img_sha = compute_image_sha256(img_bytes)
+                        if not force and (img_sha in known_hashes or img_sha in batch_seen_hashes):
+                            post_image_records[p.post_id].append({
+                                "image_index": idx,
+                                "image_url": img_url,
+                                "image_sha256": img_sha,
+                                "message_url": msg_url,
+                                "doc_type": "duplicate_skipped",
+                                "list_date": None,
+                                "ocr_engine": "hash_cache",
+                                "entries": [],
+                            })
+                            batch_skipped_hashes += 1
+                            continue
+                        batch_seen_hashes.add(img_sha)
+                        ocr_jobs.append((p.post_id, idx, img_url, msg_url, img_sha, img_bytes))
+
+                # Run OCR (parallel processes for RapidOCR, sequential with retry for Gemini)
+                if ocr_jobs:
+                    if executor is not None:
+                        futures = [
+                            loop.run_in_executor(executor, _ocr_image_bytes_rapidocr, job[5])
+                            for job in ocr_jobs
+                        ]
+                        ocr_results = await asyncio.gather(*futures, return_exceptions=True)
+                    else:
+                        ocr_results = []
+                        for job in ocr_jobs:
+                            try:
+                                res = await extract_entries_from_image(
+                                    job[5],
+                                    provider="gemini",
+                                    gemini_api_key=settings.gemini_api_key,
+                                    gemini_model=settings.gemini_model,
+                                )
+                                ocr_results.append({
+                                    "doc_type": res.doc_type,
+                                    "list_date": res.list_date,
+                                    "ocr_engine": res.ocr_engine,
+                                    "entries": [e.to_dict() for e in res.entries],
+                                })
+                            except Exception as exc:
+                                ocr_results.append(exc)
+
+                    for job, result in zip(ocr_jobs, ocr_results, strict=True):
+                        post_id, idx, img_url, msg_url, img_sha, _ = job
+                        if isinstance(result, BaseException):
+                            print(f"  [WARN] post {post_id} img {idx} OCR failed: {result}", flush=True)
+                            post_ok[post_id] = False
+                            batch_errors += 1
+                            continue
+                        known_hashes.add(img_sha)
+                        post_image_records[post_id].append({
+                            "image_index": idx,
+                            "image_url": img_url,
+                            "image_sha256": img_sha,
+                            "message_url": msg_url,
+                            "doc_type": result["doc_type"],
+                            "list_date": result["list_date"],
+                            "ocr_engine": result["ocr_engine"],
+                            "entries": result["entries"],
+                        })
+
+                for p in batch_posts:
+                    images_out = sorted(post_image_records[p.post_id], key=lambda item: item["image_index"])
+                    if not p.photo_urls:
+                        status = "skipped_docs_only" if p.document_titles else "no_media"
+                    else:
+                        status = "processed" if post_ok[p.post_id] else "error"
+                    batch_payload.append({
+                        "post_id": p.post_id,
+                        "source_name": p.source_name,
+                        "source_url": p.source_url,
+                        "posted_at": p.posted_at,
+                        "caption": p.caption,
+                        "context_caption": p.context_caption,
+                        "photo_count": len(p.photo_urls),
+                        "doc_count": len(p.document_titles),
+                        "status": status,
+                        "images": images_out,
+                    })
+
+                resp = await client.post(
+                    f"{ingest_url.rstrip('/')}/api/ingest",
+                    headers=headers,
+                    json={"posts": batch_payload, "notify": not backfill},
+                )
+                resp.raise_for_status()
+                res_json = resp.json()
+
+                totals["posts_ingested"] += int(res_json.get("posts_ingested", 0))
+                totals["images_ingested"] += int(res_json.get("images_ingested", 0))
+                totals["images_skipped_hash"] += batch_skipped_hashes
+                totals["entries_ingested"] += int(res_json.get("entries_ingested", 0))
+                totals["matches_found"] += int(res_json.get("matches_found", 0))
+                totals["errors"] += batch_errors
+
+                ids_str = ",".join(str(p.post_id) for p in batch_posts)
+                print(
+                    f"[batch {batch_idx + 1}/{total_batches}] posts=[{ids_str}] "
+                    f"imgs={res_json.get('images_ingested', 0)} (skipped_dup={batch_skipped_hashes}) "
+                    f"entries={res_json.get('entries_ingested', 0)} total_entries={totals['entries_ingested']} "
+                    f"errs={batch_errors}",
+                    flush=True,
+                )
+
+                if not backfill:
+                    for m in res_json.get("matches") or []:
+                        if (
+                            m.get("notify_channel") == "bot_dm"
+                            and m.get("notification_status") == "logged_only"
+                            and m.get("bot_chat_id")
+                            and m.get("dm_text")
+                        ):
+                            await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
+
+    return totals
 
 
 async def _main() -> None:
-    parser = argparse.ArgumentParser(description="Run a single web-feed scan cycle")
+    parser = argparse.ArgumentParser(description="Run a single web-feed scan cycle or historical backfill")
     parser.add_argument("--feed-url", default=None, help="Override SOURCE_FEED_URL for this run")
-    parser.add_argument("--pages", type=int, default=1, help="Number of feed preview pages to fetch")
+    parser.add_argument("--pages", type=int, default=2, help="Number of feed preview pages to fetch")
+    parser.add_argument("--all", action="store_true", help="Walk full available feed history (up to 200 pages)")
+    parser.add_argument("--batch-size", type=int, default=3, help="Posts per /api/ingest checkpoint batch")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel OCR worker processes for rapidocr")
+    parser.add_argument("--backfill", action="store_true", help="Historical backfill mode (notify=false)")
     parser.add_argument("--force", action="store_true", help="Re-OCR posts even if already processed")
+    parser.add_argument(
+        "--provider",
+        choices=["rapidocr", "gemini"],
+        default=None,
+        help="Override OCR provider for this run",
+    )
     parser.add_argument("--ingest-url", default=None, help="Optional remote Telescope base URL to push OCR results to")
     parser.add_argument("--admin-key", default=None, help="Optional X-Admin-Key for /api/ingest")
     args = parser.parse_args()
 
+    pages = 200 if args.all else args.pages
     settings = get_settings()
     if args.ingest_url:
         feed_url = (args.feed_url or settings.source_feed_url).strip()
@@ -122,16 +313,21 @@ async def _main() -> None:
             feed_url=feed_url,
             ingest_url=args.ingest_url,
             admin_key=args.admin_key or settings.admin_api_key,
-            pages=args.pages,
+            pages=pages,
+            batch_size=max(1, args.batch_size),
+            workers=max(1, args.workers),
+            backfill=args.backfill,
+            force=args.force,
+            provider_override=args.provider,
         )
-        print(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2), flush=True)
         return
 
     db = Database(settings.db_path)
     summary = await run_scan(
         settings,
         db,
-        max_pages=args.pages,
+        max_pages=pages,
         force_reprocess=args.force,
         feed_url_override=args.feed_url,
     )

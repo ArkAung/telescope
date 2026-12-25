@@ -251,3 +251,79 @@ def test_scan_disabled_message_when_source_unset(tmp_path: Path) -> None:
     detail = resp.json()["detail"]
     assert "Direct server scanning is disabled" in detail
     assert "SOURCE_FEED_URL" not in detail
+
+
+def test_ingest_state_backfill_message_url_and_multitoken_search(tmp_path: Path) -> None:
+    client, db = _make_client(tmp_path, admin_api_key="ingest-key")
+    db.create_subscription(
+        name="ALPHA GAMMA",
+        normalized_name="ALPHA GAMMA",
+        masked_identifier=None,
+        notify_channel="email",
+        email="alpha@example.com",
+        notify_once=True,
+    )
+
+    assert client.get("/api/ingest/state").status_code == 401
+
+    ingest_res = client.post(
+        "/api/ingest",
+        headers={"X-Admin-Key": "ingest-key"},
+        json={
+            "notify": False,
+            "posts": [
+                {
+                    "post_id": 901,
+                    "source_name": "sample",
+                    "source_url": "https://example.com/posts/901",
+                    "posted_at": "2026-12-20T09:00:00+00:00",
+                    "images": [
+                        {
+                            "image_index": 0,
+                            "image_url": "https://example.com/img901.jpg",
+                            "image_sha256": "abc123def456",
+                            "message_url": "https://example.com/posts/905?single",
+                            "doc_type": "category_table",
+                            "list_date": "31-12-2026",
+                            "ocr_engine": "rapidocr",
+                            "entries": [
+                                {
+                                    "row_number": 1,
+                                    "raw_name": "ALPHABETAGAMMA",
+                                    "normalized_name": "ALPHABETAGAMMA",
+                                    "raw_identifier": "XY12**99",
+                                    "masked_identifier": "XY12**99",
+                                    "list_date": "31-12-2026",
+                                    "list_type": "category_table",
+                                    "confidence": 0.97,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert ingest_res.status_code == 200
+    body = ingest_res.json()
+    assert body["matches_found"] == 0  # notify=False must not alert during backfill
+
+    state = client.get("/api/ingest/state", headers={"X-Admin-Key": "ingest-key"}).json()
+    assert state["processed_post_ids"] == [901]
+    assert state["processed_image_hashes"] == ["abc123def456"]
+    assert state["lowest_post_id"] == 901
+    assert state["highest_post_id"] == 901
+    assert state["posts_count"] == 1
+    assert state["entries_count"] == 1
+
+    # Active subscription should still be active (not matched during notify=False backfill)
+    assert len(db.list_active_subscriptions()) == 1
+
+    # Multi-token search matches spaceless OCR name and exposes exact per-photo message URL
+    search_res = client.get("/api/search", params={"q": "ALPHA GAMMA"}).json()
+    assert search_res["count"] == 1
+    item = search_res["results"][0]
+    assert item["raw_name"] == "ALPHABETAGAMMA"
+    assert item["source_url"] == "https://example.com/posts/905?single"
+    assert item["list_date"] == "31-12-2026"
+

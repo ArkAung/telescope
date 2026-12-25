@@ -130,19 +130,29 @@
     }
   }
 
+  function formatShortDate(iso) {
+    if (!iso) return "";
+    try {
+      return new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" });
+    } catch {
+      return iso;
+    }
+  }
+
   function renderMatchCard(item) {
     const transition =
       item.from_category && item.to_category ? ` · ${esc(item.from_category)} → ${esc(item.to_category)}` : "";
-    const listDate = item.list_date ? `Date: <strong>${esc(item.list_date)}</strong>` : "See source notice";
+    const listDate = item.list_date ? `List date: <strong>${esc(item.list_date)}</strong>` : "See source notice";
+    const postedDate = item.posted_at ? ` · Posted: ${esc(formatShortDate(item.posted_at))}` : "";
     const idText = item.masked_identifier ? `<span class="mono">${esc(item.masked_identifier)}</span>` : "No ID listed";
     const sourceLink = item.source_url
-      ? `<div class="result-meta"><a href="${esc(item.source_url)}" target="_blank" rel="noopener">View source post #${esc(item.post_id)} ↗</a></div>`
+      ? `<div class="result-meta"><a href="${esc(item.source_url)}" target="_blank" rel="noopener">View original post #${esc(item.post_id)} ↗</a></div>`
       : "";
     return `
       <div class="result-item">
         <div>
           <div class="result-name">${esc(item.raw_name || item.name)}</div>
-          <div class="result-meta">${idText}${transition} · ${listDate}</div>
+          <div class="result-meta">${idText}${transition} · ${listDate}${postedDate}</div>
           ${sourceLink}
         </div>
         <div>${typeBadge(item.list_type)}</div>
@@ -449,8 +459,27 @@
     }
   });
 
-  // Search form
+  // Search form (submit + 250ms debounced type-as-you-go)
   document.getElementById("searchForm").addEventListener("submit", runSearch);
+  let searchDebounceTimer = null;
+  function handleLiveSearchInput() {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = window.setTimeout(() => {
+      const q = document.getElementById("searchName").value.trim();
+      const id = document.getElementById("searchIdentifier").value.trim();
+      if (!q && !id) {
+        document.getElementById("searchMeta").textContent =
+          "Type at least 2 letters above to search across all indexed lists.";
+        document.getElementById("searchResults").innerHTML = "";
+        return;
+      }
+      if (q.length >= 2 || id.length >= 4) {
+        runSearch();
+      }
+    }, 250);
+  }
+  document.getElementById("searchName").addEventListener("input", handleLiveSearchInput);
+  document.getElementById("searchIdentifier").addEventListener("input", handleLiveSearchInput);
 
   // Manual scan trigger
   document.getElementById("scanNowBtn").addEventListener("click", async () => {
@@ -496,5 +525,4 @@
   // Initial load
   loadHealth();
   loadPosts();
-  runSearch();
 })();

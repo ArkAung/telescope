@@ -97,8 +97,9 @@ async def ingest_posts(
     settings: Settings,
     db: Any,
     posts_payload: list[dict[str, Any]],
+    notify: bool = True,
 ) -> dict[str, Any]:
-    """Persist pre-extracted posts/entries pushed by an external OCR worker and notify matches."""
+    """Persist pre-extracted posts/entries pushed by an external OCR worker and optionally notify matches."""
     run_id = db.start_scan_run()
     posts_ingested = 0
     images_ingested = 0
@@ -109,11 +110,20 @@ async def ingest_posts(
         for post in posts_payload:
             post_id = int(post["post_id"])
             images = post.get("images") or []
+            if hasattr(db, "save_post_bundle"):
+                stored_all = db.save_post_bundle(post, images)
+                posts_ingested += 1
+                images_ingested += len(images)
+                entries_ingested += len(stored_all)
+                new_entries.extend(stored_all)
+                continue
+
             status = post.get("status") or ("processed" if images else "no_media")
+            post_source_url = post.get("source_url") or ""
             db.upsert_post(
                 post_id=post_id,
                 source_name=post.get("source_name") or "feed",
-                source_url=post.get("source_url") or "",
+                source_url=post_source_url,
                 posted_at=post.get("posted_at"),
                 caption=post.get("caption") or "",
                 context_caption=post.get("context_caption") or "",
@@ -123,6 +133,7 @@ async def ingest_posts(
             )
             posts_ingested += 1
             for img in images:
+                msg_url = img.get("message_url") or post_source_url
                 stored = db.replace_post_image_entries(
                     post_id=post_id,
                     image_index=int(img.get("image_index", 0)),
@@ -131,14 +142,16 @@ async def ingest_posts(
                     list_date=img.get("list_date"),
                     ocr_engine=img.get("ocr_engine") or "external",
                     entries=img.get("entries") or [],
+                    image_sha256=img.get("image_sha256"),
+                    message_url=msg_url,
                 )
                 for row in stored:
-                    row.setdefault("source_url", post.get("source_url") or "")
+                    row.setdefault("source_url", msg_url)
                 images_ingested += 1
                 entries_ingested += len(stored)
                 new_entries.extend(stored)
 
-        matches = await match_and_notify_for_entries(settings, db, new_entries)
+        matches = await match_and_notify_for_entries(settings, db, new_entries) if notify else []
         db.finish_scan_run(
             run_id=run_id,
             status="completed",
@@ -198,6 +211,7 @@ async def run_scan(
 
         try:
             processed_ids = set() if force_reprocess else db.get_processed_post_ids()
+            known_hashes = set() if force_reprocess else db.get_processed_image_hashes()
             posts = await fetch_recent_posts(
                 feed_url=feed_url,
                 max_pages=pages,
@@ -239,9 +253,33 @@ async def run_scan(
 
                 post_ok = True
                 for img_idx, img_url in enumerate(post.photo_urls):
+                    msg_url = (
+                        post.photo_message_urls[img_idx]
+                        if img_idx < len(post.photo_message_urls)
+                        else post.source_url
+                    )
                     try:
                         img_bytes = await download_image(img_url)
+                        from app.ocr import compute_image_sha256
+
+                        img_sha = compute_image_sha256(img_bytes)
+                        if img_sha in known_hashes:
+                            db.replace_post_image_entries(
+                                post_id=post.post_id,
+                                image_index=img_idx,
+                                image_url=img_url,
+                                doc_type="duplicate_skipped",
+                                list_date=None,
+                                ocr_engine="hash_cache",
+                                entries=[],
+                                image_sha256=img_sha,
+                                message_url=msg_url,
+                            )
+                            logger.info("Post %d img %d skipped (duplicate hash %s)", post.post_id, img_idx, img_sha[:12])
+                            continue
+
                         ocr_res = await _run_ocr_async(settings, img_bytes)
+                        known_hashes.add(img_sha)
                         stored = db.replace_post_image_entries(
                             post_id=post.post_id,
                             image_index=img_idx,
@@ -250,9 +288,11 @@ async def run_scan(
                             list_date=ocr_res.list_date,
                             ocr_engine=ocr_res.ocr_engine,
                             entries=[e.to_dict() for e in ocr_res.entries],
+                            image_sha256=img_sha,
+                            message_url=msg_url,
                         )
                         for row in stored:
-                            row["source_url"] = post.source_url
+                            row["source_url"] = msg_url
                         images_processed += 1
                         entries_extracted += len(stored)
                         new_entries.extend(stored)
