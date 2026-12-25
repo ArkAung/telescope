@@ -25,7 +25,9 @@ __pycache__/
 !app/static/img/*.webp
 README.md
 pyproject.toml
-requirements.txt
+requirements-cloud.txt
+uv.lock
+.python-version
 .firebaserc
 firestore.rules
 firebase-blueprint.json
