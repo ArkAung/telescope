@@ -1,16 +1,163 @@
 (() => {
-  const TYPE_LABELS = {
-    category_table: { label: "Category Table", cls: "badge-cat" },
-    id_table: { label: "ID Table", cls: "badge-id" },
-    dated_id_table: { label: "Dated ID Table", cls: "badge-list" },
-    numbered_list: { label: "Numbered List", cls: "badge-list" },
-    non_list: { label: "Notice", cls: "" },
+  const I18N = {
+    en: {
+      heroTitle: "Find your name in seconds!",
+      heroSubtitle:
+        "Search published lists right away — or turn on a free alert and we'll message you when your name appears.",
+      tabSearch: "Search Now",
+      tabWatch: "Get Free Alerts",
+      searchPlaceholder: "Type your English name (e.g. ALEX MORGAN)",
+      searchBtn: "Search",
+      searchIdToggleClosed: "+ Add optional 6-char ID",
+      searchIdToggleOpen: "− Hide optional ID",
+      searchIdLabel: "Partial ID (optional — first 2 letters + 2 digits + last 2 digits)",
+      searchIdPlaceholder: "e.g. AB12**56 or AB1256",
+      searchIdle: "Type at least 2 letters to check all indexed lists.",
+      searching: "Searching…",
+      searchFailed: "Search failed. Please try again.",
+      foundTitle: "Good news — your name is on the list!",
+      foundSub: (n) => `${n} matching entr${n === 1 ? "y" : "ies"} found.`,
+      metaDate: "List Date",
+      metaId: "Masked ID",
+      metaNoId: "Not listed",
+      metaPosted: "Posted",
+      metaCategory: "Category",
+      metaSeeNotice: "See original post",
+      verifyBtn: "Verify Original Post",
+      watchAnotherBtn: "Watch another name",
+      notFoundTitle: "Not found yet — don't worry!",
+      notFoundText: (q) => `We didn't find "${q}" in the indexed lists yet. Want us to watch it for free?`,
+      notFoundEmptyText: "No matches found for that search. Try a shorter name or set up a free alert.",
+      watchThisNameBtn: (q) => `Watch "${q}" for free`,
+      watchIntro:
+        "Enter your English name below. We'll check existing lists first and let you turn on free direct-message alerts in one tap.",
+      subNameLabel: "Full Name (English)",
+      subNamePlaceholder: "e.g. ALEX MORGAN",
+      partialIdToggleClosed: "+ Add optional 6-char ID (more accurate)",
+      partialIdToggleOpen: "− Skip optional ID (name only)",
+      partialIdHelper:
+        "Only the first 2 letters + 2 digits and last 2 digits are needed. The middle 2 digits are never collected.",
+      segHintPrefix: "First 2 letters + 2 digits",
+      segHintStars: "Skipped",
+      segHintSuffix: "Last 2 digits",
+      idPreviewEmpty: "Optional — leave blank if you only want to match by name.",
+      idPreviewValid: (val) => `Will be saved as ${val} — middle 2 digits are never stored.`,
+      idPreviewBadPrefix: "First box needs 2 letters + 2 digits (e.g. AB12 or A199).",
+      idPreviewBadSuffix: "Second box needs the last 2 digits (e.g. 56).",
+      notifyOnceLabel: "Stop watching automatically once my name is found",
+      subSubmitBtn: "Create Free Alert",
+      subSavingBtn: "Saving…",
+      errPartialIncomplete: "Please enter both parts (e.g. AB12 and 56), or hide the optional ID.",
+      errNetwork: "Network error while saving your alert. Please try again.",
+      errGeneric: "Please check your inputs and try again.",
+      celebrateTitle: "You're almost done!",
+      celebrateSub: (name, idNote) => `Alert saved for ${name}${idNote}. Tap Start in the chat below to turn on free instant messages.`,
+      celebrateSubNoBot: (name, idNote) => `Your alert for ${name}${idNote} is saved and ready once the alert bot is connected.`,
+      celebrateStep1: (handle) => `Tap the button below to open @${handle}.`,
+      celebrateStep2: "Press Start in the chat — the bot will instantly confirm your alert is active.",
+      openBotBtn: (handle) => `Open @${handle} & Tap Start`,
+      manualSummary: "Button didn't open? Connect manually",
+      manualSendText: (code, handle) => `Send ${code} to @${handle}`,
+      copyBtn: "Copy code",
+      copiedBtn: "Copied!",
+      backToSearchBtn: "Back to Search",
+      unsubscribeLink: "Stop this alert",
+      immediateMatchSub: "Your one-time alert matched immediately — tap above to verify the original post.",
+      freshnessText: (dateStr, count) => `Last checked: ${dateStr} · ${count.toLocaleString()} names indexed`,
+      freshnessEmpty: (count) => `Ready · ${count.toLocaleString()} names indexed`,
+      freshnessLoading: "Loading latest update…",
+      freshnessUnavailable: "Status unavailable",
+      footer: "Independent helper tool. Always verify details directly on the original published post.",
+      idNoteSaved: (masked) => ` (${masked})`,
+      idNoteNone: "",
+    },
+    my: {
+      heroTitle: "သင့်အမည်ကို ချက်ချင်း ရှာဖွေပါ!",
+      heroSubtitle:
+        "ထုတ်ပြန်ထားသော စာရင်းများထဲမှာ မိမိအမည် ပါ/မပါ အခုချက်ချင်း စစ်ဆေးပါ — မပါသေးရင် အခမဲ့ စောင့်ကြည့် ဖွင့်ထားနိုင်ပါတယ်။",
+      tabSearch: "ရှာဖွေမည်",
+      tabWatch: "စောင့်ကြည့် ဖွင့်မည်",
+      searchPlaceholder: "အင်္ဂလိပ်အမည် ရိုက်ထည့်ပါ (ဥပမာ - ALEX MORGAN)",
+      searchBtn: "ရှာဖွေမည်",
+      searchIdToggleClosed: "+ နံပါတ်အတို ၆ လုံးနဲ့ ထပ်စစ်ရန် (မထည့်လည်းရပါတယ်)",
+      searchIdToggleOpen: "− နံပါတ်အတို ပိတ်ထားရန်",
+      searchIdLabel: "နံပါတ်အတို (ရှေ့စာလုံး ၂ + ဂဏန်း ၂ + နောက်ဂဏန်း ၂)",
+      searchIdPlaceholder: "ဥပမာ - AB12**56 သို့ AB1256",
+      searchIdle: "စာလုံး ၂ လုံးအထက် ရိုက်ထည့်ပြီး ချက်ချင်း ရှာဖွေနိုင်ပါတယ်။",
+      searching: "ရှာဖွေနေပါသည်…",
+      searchFailed: "ရှာဖွေရာတွင် အဆင်မပြေပါ။ ထပ်မံကြိုးစားပေးပါ။",
+      foundTitle: "သင့်အမည် တွေ့ရှိပါပြီ!",
+      foundSub: (n) => `စာရင်းထဲမှာ တိုက်ဆိုင်သည့် အမည် ${n} ခု တွေ့ရှိပါတယ်။`,
+      metaDate: "စာရင်းရက်စွဲ",
+      metaId: "နံပါတ် (အတို)",
+      metaNoId: "မပါဝင်ပါ",
+      metaPosted: "တင်သည့်ရက်",
+      metaCategory: "အမျိုးအစား",
+      metaSeeNotice: "မူရင်းပို့စ်တွင် ကြည့်ပါ",
+      verifyBtn: "မူရင်းပို့စ် ဖွင့်ကြည့်ရန်",
+      watchAnotherBtn: "အခြားအမည် စောင့်ကြည့်ရန်",
+      notFoundTitle: "စာရင်းထဲမှာ မတွေ့သေးပါ",
+      notFoundText: (q) => `「${q}」 ကို လက်ရှိစာရင်းများထဲမှာ မတွေ့သေးပါ။ နောက်ထွက်မယ့် စာရင်းတွေမှာ အခမဲ့ စောင့်ကြည့်ပေးရမလား?`,
+      notFoundEmptyText: "တိုက်ဆိုင်သည့် အမည် မတွေ့သေးပါ။ အမည်အတိုလေးနဲ့ ထပ်ရှာကြည့်ပါ (သို့) စောင့်ကြည့် ဖွင့်ထားနိုင်ပါတယ်။",
+      watchThisNameBtn: (q) => `「${q}」 ကို အခမဲ့ စောင့်ကြည့်မည်`,
+      watchIntro:
+        "အင်္ဂလိပ်အမည်ကို ရိုက်ထည့်လိုက်ပါ။ လက်ရှိစာရင်းကို အရင်စစ်ပေးပြီး မတွေ့သေးရင် တစ်ချက်နှိပ်ရုံနဲ့ အခမဲ့ သတိပေးချက် ဖွင့်နိုင်ပါတယ်။",
+      subNameLabel: "အင်္ဂလိပ်အမည် အပြည့်အစုံ",
+      subNamePlaceholder: "ဥပမာ - ALEX MORGAN",
+      partialIdToggleClosed: "+ နံပါတ်အတို ၆ လုံး ထည့်ရန် (မထည့်လည်းရပါတယ်)",
+      partialIdToggleOpen: "− နံပါတ်အတို မထည့်ပါ (အမည်တစ်ခုတည်း)",
+      partialIdHelper:
+        "ရှေ့စာလုံး ၂ လုံး + ဂဏန်း ၂ လုံး နှင့် နောက်ဆုံးဂဏန်း ၂ လုံးသာ လိုအပ်ပါတယ်။ အလယ်ဂဏန်း ၂ လုံးကို လုံးဝ မသိမ်းပါ။",
+      segHintPrefix: "ရှေ့စာလုံး ၂ + ဂဏန်း ၂",
+      segHintStars: "မလိုပါ",
+      segHintSuffix: "နောက်ဆုံး ဂဏန်း ၂",
+      idPreviewEmpty: "မထည့်လည်းရပါတယ် — အမည်တစ်ခုတည်းနဲ့လည်း စောင့်ကြည့်နိုင်ပါတယ်။",
+      idPreviewValid: (val) => `${val} အဖြစ် သိမ်းဆည်းပါမည် — အလယ်ဂဏန်း ၂ လုံးကို မသိမ်းပါ။`,
+      idPreviewBadPrefix: "ပထမအကွက်မှာ စာလုံး ၂ လုံး + ဂဏန်း ၂ လုံး (ဥပမာ AB12) ရိုက်ထည့်ပါ။",
+      idPreviewBadSuffix: "ဒုတိယအကွက်မှာ နောက်ဆုံးဂဏန်း ၂ လုံး (ဥပမာ 56) ရိုက်ထည့်ပါ။",
+      notifyOnceLabel: "တစ်ကြိမ်တွေ့ရှိပြီးပါက အလိုအလျောက် ရပ်ထားမည်",
+      subSubmitBtn: "အခမဲ့ စောင့်ကြည့် ဖွင့်မည်",
+      subSavingBtn: "သိမ်းဆည်းနေပါသည်…",
+      errPartialIncomplete: "အကွက် ၂ ခုလုံး ဖြည့်ပေးပါ (ဥပမာ AB12 နှင့် 56)၊ သို့မဟုတ် နံပါတ်အတို ပိတ်ထားပါ။",
+      errNetwork: "ချိတ်ဆက်မှု အဆင်မပြေပါ။ ထပ်မံကြိုးစားပေးပါ။",
+      errGeneric: "ဖြည့်ထားသော အချက်အလက်ကို ပြန်စစ်ပေးပါ။",
+      celebrateTitle: "အဆင်ပြေပါပြီ!",
+      celebrateSub: (name, idNote) => `${name}${idNote} ကို မှတ်ထားလိုက်ပါပြီ။ အောက်ပါခလုတ်ကိုနှိပ်ပြီး Start ကိုနှိပ်ပေးရုံနဲ့ အခမဲ့ သတိပေးချက် ရပါပြီ။`,
+      celebrateSubNoBot: (name, idNote) => `${name}${idNote} ကို မှတ်ထားလိုက်ပါပြီ။ ချိတ်ဆက်ပြီးတာနဲ့ အကြောင်းကြားပေးပါမယ်။`,
+      celebrateStep1: (handle) => `အောက်ပါ ခလုတ်ကိုနှိပ်ပြီး @${handle} ကို ဖွင့်ပါ။`,
+      celebrateStep2: "ချက်ထဲမှာ Start ကို နှိပ်လိုက်ပါ — အတည်ပြုစာ ချက်ချင်း ပြန်လာပါမယ်။",
+      openBotBtn: (handle) => `@${handle} ဖွင့်ပြီး Start နှိပ်ရန်`,
+      manualSummary: "ခလုတ်မပွင့်ရင် ကိုယ်တိုင်ချိတ်ဆက်ရန်",
+      manualSendText: (code, handle) => `@${handle} သို့ ${code} ပို့ပေးပါ`,
+      copyBtn: "ကုဒ်ကူးရန်",
+      copiedBtn: "ကူးပြီးပါပြီ!",
+      backToSearchBtn: "ပင်မစာမျက်နှာသို့ ပြန်သွားမည်",
+      unsubscribeLink: "ဒီသတိပေးချက်ကို ရပ်ရန်",
+      immediateMatchSub: "စာရင်းထဲမှာ တွေ့ရှိပြီးသား ဖြစ်ပါတယ်။ အပေါ်ကခလုတ်ကိုနှိပ်ပြီး မူရင်းပို့စ်ကို စစ်ဆေးနိုင်ပါတယ်။",
+      freshnessText: (dateStr, count) => `နောက်ဆုံး စစ်ဆေးချိန်: ${dateStr} · အမည် ${count.toLocaleString()} ခု`,
+      freshnessEmpty: (count) => `အသင့်ဖြစ်ပါပြီ · အမည် ${count.toLocaleString()} ခု`,
+      freshnessLoading: "နောက်ဆုံးအခြေအနေ ဖွင့်နေပါသည်…",
+      freshnessUnavailable: "အခြေအနေ ကြည့်မရသေးပါ",
+      footer: "သီးခြားကူညီပေးသည့် ကိရိယာတစ်ခုသာ ဖြစ်ပါတယ်။ မူရင်းပို့စ်တွင် အမြဲ ထပ်မံတိုက်ဆိုင်စစ်ဆေးပေးပါ။",
+      idNoteSaved: (masked) => ` (${masked})`,
+      idNoteNone: "",
+    },
   };
 
-  let requiresAdminKey = false;
-  let currentSourceLabel = "Document Feed";
+  let locale = "en";
+  let userChoseLocale = false;
+  let healthLoaded = false;
+  let currentAppName = "Telescope";
   let currentBotHandle = "";
   let currentBotDeepLinkBase = "";
+  let lastHealthData = null;
+  let lastSearchPayload = null;
+  let lastSubscribeData = null;
+  let activeTab = "search";
+  let searchIdOpen = false;
+  let partialIdOpen = false;
+
+  const t = () => I18N[locale] || I18N.en;
 
   const esc = (str) =>
     String(str ?? "")
@@ -20,251 +167,425 @@
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&#39;");
 
+  const PREFIX_RE = /^[A-Z][A-Z0-9]\d{2}$/;
+  const SUFFIX_RE = /^\d{2}$/;
+
   function maskIdentifierPreview(raw) {
     const compact = raw.trim().toUpperCase().replace(/[\s\-_/]+/g, "");
-    if (!compact) return { state: "empty", value: null, prefix: "", suffix: "" };
+    if (!compact) return { state: "empty", prefix: "", suffix: "" };
     const maskedMatch = compact.match(/^([A-Z0-9]{4})[*X.'"\-~+_]{1,4}([A-Z0-9]{2})$/);
-    if (maskedMatch) {
-      return { state: "valid", value: `${maskedMatch[1]}**${maskedMatch[2]}`, prefix: maskedMatch[1], suffix: maskedMatch[2] };
-    }
+    if (maskedMatch) return { state: "valid", prefix: maskedMatch[1], suffix: maskedMatch[2] };
     const partialMatch = compact.match(/^([A-Z][A-Z0-9]\d{2})(\d{2})$/);
-    if (partialMatch) {
-      return { state: "valid", value: `${partialMatch[1]}**${partialMatch[2]}`, prefix: partialMatch[1], suffix: partialMatch[2] };
-    }
+    if (partialMatch) return { state: "valid", prefix: partialMatch[1], suffix: partialMatch[2] };
     const fullMatch = compact.match(/^([A-Z0-9]{4})[A-Z0-9]{1,3}([A-Z0-9]{2})$/);
     if (fullMatch && compact.length >= 7 && compact.length <= 9) {
-      return { state: "valid", value: `${fullMatch[1]}**${fullMatch[2]}`, prefix: fullMatch[1], suffix: fullMatch[2] };
+      return { state: "valid", prefix: fullMatch[1], suffix: fullMatch[2] };
     }
-    return { state: "invalid", value: null, prefix: "", suffix: "" };
+    return { state: "invalid", prefix: "", suffix: "" };
   }
 
-  function formatDate(iso) {
+  function formatDate(iso, short = false) {
     if (!iso) return "—";
     try {
-      return new Date(iso).toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "short",
-      });
+      return new Date(iso).toLocaleString(
+        locale === "my" ? "my-MM" : undefined,
+        short ? { dateStyle: "medium" } : { dateStyle: "medium", timeStyle: "short" }
+      );
     } catch {
       return iso;
     }
   }
 
-  function typeBadge(typeKey) {
-    const info = TYPE_LABELS[typeKey] || { label: typeKey || "Notice", cls: "" };
-    return `<span class="badge ${info.cls}">${esc(info.label)}</span>`;
+  function applyBranding() {
+    const titleEl = document.querySelector(".brand-title");
+    if (titleEl) titleEl.textContent = currentAppName;
+    document.title = locale === "my" ? `${currentAppName} — အမည်ရှာဖွေရေးနှင့် သတိပေးချက်` : `${currentAppName} — List Alerts`;
+  }
+
+  function updateFreshness() {
+    const el = document.getElementById("freshnessText");
+    if (!lastHealthData) {
+      el.textContent = healthLoaded ? t().freshnessUnavailable : t().freshnessLoading;
+      return;
+    }
+    const count = Number(lastHealthData.entries_count || 0);
+    if (lastHealthData.last_scan) {
+      const ts = lastHealthData.last_scan.finished_at || lastHealthData.last_scan.started_at;
+      el.textContent = t().freshnessText(formatDate(ts, false), count);
+    } else {
+      el.textContent = t().freshnessEmpty(count);
+    }
+  }
+
+  function updateIdPreview() {
+    const preview = document.getElementById("maskPreview");
+    preview.classList.remove("valid", "invalid");
+    const prefix = document.getElementById("subIdPrefix").value.trim().toUpperCase();
+    const suffix = document.getElementById("subIdSuffix").value.trim();
+
+    if (!prefix && !suffix) {
+      preview.textContent = t().idPreviewEmpty;
+      return;
+    }
+    if (PREFIX_RE.test(prefix) && SUFFIX_RE.test(suffix)) {
+      preview.classList.add("valid");
+      preview.textContent = t().idPreviewValid(`${prefix}**${suffix}`);
+      return;
+    }
+    preview.classList.add("invalid");
+    preview.textContent = prefix && !PREFIX_RE.test(prefix) ? t().idPreviewBadPrefix : t().idPreviewBadSuffix;
+  }
+
+  function applyLocaleStrings() {
+    const d = t();
+    document.documentElement.lang = locale;
+    document.getElementById("langMy").classList.toggle("active", locale === "my");
+    document.getElementById("langEn").classList.toggle("active", locale === "en");
+
+    document.getElementById("heroTitle").textContent = d.heroTitle;
+    document.getElementById("heroSubtitle").textContent = d.heroSubtitle;
+    document.getElementById("tabSearchLabel").textContent = d.tabSearch;
+    document.getElementById("tabWatchLabel").textContent = d.tabWatch;
+
+    document.getElementById("searchName").placeholder = d.searchPlaceholder;
+    document.getElementById("searchBtnLabel").textContent = d.searchBtn;
+    document.getElementById("toggleSearchIdBtn").textContent = searchIdOpen
+      ? d.searchIdToggleOpen
+      : d.searchIdToggleClosed;
+    document.getElementById("searchIdLabel").textContent = d.searchIdLabel;
+    document.getElementById("searchIdentifier").placeholder = d.searchIdPlaceholder;
+
+    document.getElementById("watchIntro").textContent = d.watchIntro;
+    document.getElementById("subNameLabel").textContent = d.subNameLabel;
+    document.getElementById("subName").placeholder = d.subNamePlaceholder;
+    document.getElementById("togglePartialIdBtn").textContent = partialIdOpen
+      ? d.partialIdToggleOpen
+      : d.partialIdToggleClosed;
+    document.getElementById("partialIdHelper").textContent = d.partialIdHelper;
+    document.getElementById("segHintPrefix").textContent = d.segHintPrefix;
+    document.getElementById("segHintStars").textContent = d.segHintStars;
+    document.getElementById("segHintSuffix").textContent = d.segHintSuffix;
+    document.getElementById("notifyOnceLabel").textContent = d.notifyOnceLabel;
+    document.getElementById("subSubmitLabel").textContent = d.subSubmitBtn;
+    document.getElementById("footerText").textContent = d.footer;
+
+    applyBranding();
+    updateFreshness();
+    updateIdPreview();
+
+    if (lastSearchPayload) {
+      renderSearchResults(lastSearchPayload.data, lastSearchPayload.query);
+    } else {
+      document.getElementById("searchMeta").textContent = d.searchIdle;
+    }
+    if (lastSubscribeData) {
+      renderSubscribeSuccess(lastSubscribeData);
+    }
+  }
+
+  function setLocale(nextLocale, manual = false) {
+    if (nextLocale !== "my" && nextLocale !== "en") return;
+    if (manual) userChoseLocale = true;
+    locale = nextLocale;
+    applyLocaleStrings();
+  }
+
+  function setActiveTab(nextTab) {
+    activeTab = nextTab;
+    const isSearch = nextTab === "search";
+    document.getElementById("tabSearch").classList.toggle("active", isSearch);
+    document.getElementById("tabSearch").setAttribute("aria-selected", String(isSearch));
+    document.getElementById("tabWatch").classList.toggle("active", !isSearch);
+    document.getElementById("tabWatch").setAttribute("aria-selected", String(!isSearch));
+    document.getElementById("searchPanel").classList.toggle("hidden", !isSearch);
+    document.getElementById("watchPanel").classList.toggle("hidden", isSearch);
+  }
+
+  function buildMatchCardHtml(item) {
+    const d = t();
+    const listDate = item.list_date || d.metaSeeNotice;
+    const idVal = item.masked_identifier || d.metaNoId;
+    const postedVal = item.posted_at ? formatDate(item.posted_at, true) : "";
+    const catVal =
+      item.from_category && item.to_category ? `${item.from_category} → ${item.to_category}` : "";
+
+    const verifyBtn = item.source_url
+      ? `<a class="btn btn-green" href="${esc(item.source_url)}" target="_blank" rel="noopener">${esc(d.verifyBtn)} ↗</a>`
+      : "";
+
+    return `
+      <article class="match-card">
+        <div class="match-name">${esc(item.raw_name || item.name)}</div>
+        <div class="match-meta-grid">
+          <div class="meta-tile">
+            <span class="meta-label">📅 ${esc(d.metaDate)}</span>
+            <span class="meta-value">${esc(listDate)}</span>
+          </div>
+          <div class="meta-tile">
+            <span class="meta-label">🪪 ${esc(d.metaId)}</span>
+            <span class="meta-value mono">${esc(idVal)}</span>
+          </div>
+          ${catVal ? `<div class="meta-tile"><span class="meta-label">↔️ ${esc(d.metaCategory)}</span><span class="meta-value">${esc(catVal)}</span></div>` : ""}
+          ${postedVal ? `<div class="meta-tile"><span class="meta-label">🕒 ${esc(d.metaPosted)}</span><span class="meta-value">${esc(postedVal)}</span></div>` : ""}
+        </div>
+        <div class="match-actions">
+          ${verifyBtn}
+          <button type="button" class="btn btn-ghost btn-sm js-watch-another">${esc(d.watchAnotherBtn)}</button>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderSearchResults(data, query) {
+    const d = t();
+    const meta = document.getElementById("searchMeta");
+    const container = document.getElementById("searchResults");
+
+    if (!data.results || data.results.length === 0) {
+      meta.textContent = "";
+      const cleanQ = (query || "").trim().toUpperCase();
+      const bodyText = cleanQ ? d.notFoundText(cleanQ) : d.notFoundEmptyText;
+      const ctaBtn = cleanQ
+        ? `<button type="button" class="btn btn-amber" id="pivotWatchBtn">${esc(d.watchThisNameBtn(cleanQ))} →</button>`
+        : `<button type="button" class="btn btn-amber" id="pivotWatchBtn">${esc(d.tabWatch)} →</button>`;
+      container.innerHTML = `
+        <div class="not-found-card">
+          <p class="not-found-title">${esc(d.notFoundTitle)}</p>
+          <p class="not-found-text">${esc(bodyText)}</p>
+          ${ctaBtn}
+        </div>
+      `;
+      const pivotBtn = document.getElementById("pivotWatchBtn");
+      if (pivotBtn) {
+        pivotBtn.addEventListener("click", () => {
+          lastSubscribeData = null;
+          document.getElementById("subResult").classList.add("hidden");
+          if (cleanQ) document.getElementById("subName").value = cleanQ;
+          const sid = document.getElementById("searchIdentifier").value.trim();
+          const parsed = maskIdentifierPreview(sid);
+          if (parsed.state === "valid") {
+            partialIdOpen = true;
+            document.getElementById("partialIdWrap").classList.remove("hidden");
+            document.getElementById("togglePartialIdBtn").setAttribute("aria-expanded", "true");
+            document.getElementById("togglePartialIdBtn").textContent = t().partialIdToggleOpen;
+            document.getElementById("subIdPrefix").value = parsed.prefix;
+            document.getElementById("subIdSuffix").value = parsed.suffix;
+            updateIdPreview();
+          }
+          setActiveTab("watch");
+          document.getElementById("subName").focus();
+        });
+      }
+      return;
+    }
+
+    meta.textContent = "";
+    container.innerHTML = `
+      <div class="found-group">
+        <div class="found-banner">
+          <span class="found-check" aria-hidden="true">✓</span>
+          <div>
+            <p class="found-banner-title">${esc(d.foundTitle)}</p>
+            <p class="found-banner-sub">${esc(d.foundSub(data.count))}</p>
+          </div>
+        </div>
+        <div class="found-cards-list">
+          ${data.results.map(buildMatchCardHtml).join("")}
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll(".js-watch-another").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        lastSubscribeData = null;
+        document.getElementById("subResult").classList.add("hidden");
+        document.getElementById("subName").value = "";
+        setActiveTab("watch");
+        document.getElementById("subName").focus();
+      });
+    });
+  }
+
+  async function runSearch(e) {
+    if (e) e.preventDefault();
+    const d = t();
+    const q = document.getElementById("searchName").value.trim();
+    const identifier = document.getElementById("searchIdentifier").value.trim();
+    const meta = document.getElementById("searchMeta");
+    const container = document.getElementById("searchResults");
+
+    if (!q && !identifier) {
+      lastSearchPayload = null;
+      meta.textContent = d.searchIdle;
+      container.innerHTML = "";
+      return;
+    }
+
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (identifier) params.set("identifier", identifier);
+    params.set("limit", "25");
+
+    meta.textContent = d.searching;
+    try {
+      const res = await fetch(`/api/search?${params.toString()}`);
+      const data = await res.json();
+      lastSearchPayload = { data, query: q };
+      renderSearchResults(data, q);
+    } catch {
+      meta.textContent = d.searchFailed;
+    }
+  }
+
+  function renderSubscribeSuccess(data) {
+    const d = t();
+    const box = document.getElementById("subResult");
+    const idNote = data.masked_identifier ? d.idNoteSaved(data.masked_identifier) : d.idNoteNone;
+
+    if (data.immediate_matches && data.immediate_matches.length > 0 && data.status === "matched") {
+      box.className = "result-panel";
+      box.innerHTML = `
+        <div class="found-group">
+          <div class="found-banner">
+            <span class="found-check" aria-hidden="true">✓</span>
+            <div>
+              <p class="found-banner-title">${esc(d.foundTitle)}</p>
+              <p class="found-banner-sub">${esc(d.immediateMatchSub)}</p>
+            </div>
+          </div>
+          <div class="found-cards-list">
+            ${data.immediate_matches.map(buildMatchCardHtml).join("")}
+          </div>
+        </div>
+      `;
+      box.querySelectorAll(".js-watch-another").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          lastSubscribeData = null;
+          box.classList.add("hidden");
+          document.getElementById("subName").value = "";
+          document.getElementById("subName").focus();
+        });
+      });
+      return;
+    }
+
+    let actionHtml = "";
+    let subText = d.celebrateSubNoBot(data.name, idNote);
+    if (data.bot_deep_link && currentBotHandle) {
+      subText = d.celebrateSub(data.name, idNote);
+      const linkCmd = `/link ${data.bot_link_token}`;
+      actionHtml = `
+        <ol class="activate-steps">
+          <li>${esc(d.celebrateStep1(currentBotHandle))}</li>
+          <li>${esc(d.celebrateStep2)}</li>
+        </ol>
+        <div class="activate-actions">
+          <a class="btn btn-green btn-full" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">${esc(d.openBotBtn(currentBotHandle))} ↗</a>
+          <button type="button" class="btn btn-ghost btn-full" id="backToSearchBtn">${esc(d.backToSearchBtn)}</button>
+        </div>
+        <details class="manual-link-details">
+          <summary>${esc(d.manualSummary)}</summary>
+          <div class="manual-link-body">
+            <span>${esc(d.manualSendText(linkCmd, currentBotHandle))}</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="copyLinkCmdBtn">${esc(d.copyBtn)}</button>
+          </div>
+        </details>
+      `;
+    } else {
+      actionHtml = `
+        <div class="activate-actions">
+          <button type="button" class="btn btn-ghost btn-full" id="backToSearchBtn">${esc(d.backToSearchBtn)}</button>
+        </div>
+      `;
+    }
+
+    box.className = "result-panel";
+    box.innerHTML = `
+      <div class="celebrate-card">
+        <img src="/static/img/mascot-celebrate.webp" alt="" class="celebrate-mascot" width="132" height="132" />
+        <h2 class="celebrate-title">${esc(d.celebrateTitle)}</h2>
+        <p class="celebrate-sub">${esc(subText)}</p>
+        ${actionHtml}
+        <a class="unsub-link" href="${esc(data.unsubscribe_url)}">${esc(d.unsubscribeLink)}</a>
+      </div>
+    `;
+
+    const backBtn = document.getElementById("backToSearchBtn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        setActiveTab("search");
+        document.getElementById("searchName").focus();
+      });
+    }
+
+    const copyBtn = document.getElementById("copyLinkCmdBtn");
+    if (copyBtn && data.bot_link_token) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(`/link ${data.bot_link_token}`);
+          copyBtn.textContent = t().copiedBtn;
+        } catch {
+          copyBtn.textContent = `/link ${data.bot_link_token}`;
+        }
+      });
+    }
   }
 
   async function loadHealth() {
     try {
       const res = await fetch("/api/health");
       const data = await res.json();
-      requiresAdminKey = Boolean(data.requires_admin_key);
-      currentSourceLabel = data.source_label || "Document Feed";
+      lastHealthData = data;
+      healthLoaded = true;
+      if (data.app_name) currentAppName = data.app_name;
       currentBotHandle = data.bot_handle || "";
       currentBotDeepLinkBase = data.bot_deep_link_base || "";
-      if (data.app_name) {
-        const titleEl = document.querySelector(".brand-title");
-        if (titleEl) titleEl.textContent = data.app_name;
-        document.title = `${data.app_name} — List Alerts`;
+      if (!userChoseLocale && (data.app_locale === "my" || data.app_locale === "en")) {
+        locale = data.app_locale;
       }
-      document.getElementById("pillSource").textContent = `Watching ${currentSourceLabel}`;
-      const scanBtn = document.getElementById("scanNowBtn");
-      if (scanBtn) {
-        scanBtn.classList.toggle("hidden", !data.source_configured);
-      }
-      const handleLabel = currentBotHandle ? `@${currentBotHandle}` : "the alert bot";
-      document.querySelectorAll(".bot-handle-label").forEach((el) => {
-        el.textContent = handleLabel;
-      });
-      const days = Math.round(data.scan_interval_hours / 24);
-      document.getElementById("pillCadence").textContent =
-        days === 1 ? "Checks daily" : `Checks every ${days} days`;
-      document.getElementById("pillIndexed").textContent =
-        `${data.entries_count} names indexed · ${data.active_subscriptions} active alerts`;
-
-      const lastScanEl = document.getElementById("lastScanText");
-      if (data.last_scan) {
-        const s = data.last_scan;
-        lastScanEl.textContent =
-          `Last scan: ${formatDate(s.finished_at || s.started_at)} (${s.status}) · ` +
-          `${s.images_processed} images, ${s.entries_extracted} entries extracted`;
-      } else {
-        lastScanEl.textContent = "No scans synced yet. Check back after the next scheduled update.";
-      }
+      applyLocaleStrings();
     } catch {
-      document.getElementById("pillIndexed").textContent = "Status unavailable";
+      lastHealthData = null;
+      healthLoaded = true;
+      applyLocaleStrings();
     }
   }
 
-  async function loadPosts() {
-    const tbody = document.getElementById("postsTableBody");
-    try {
-      const res = await fetch("/api/posts?limit=15");
-      const data = await res.json();
-      if (!data.posts || data.posts.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No posts indexed yet.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = data.posts
-        .map((p) => {
-          const types = p.doc_types && p.doc_types.length
-            ? p.doc_types.map(typeBadge).join(" ")
-            : (p.status === "skipped_docs_only" ? '<span class="badge">Document files</span>' : '<span class="badge">Notice</span>');
-          const dates = p.list_dates && p.list_dates.length
-            ? p.list_dates.map(esc).join(", ")
-            : "—";
-          const statusCls = p.status === "processed" ? "badge-id" : (p.status === "error" ? "badge-err" : "");
-          const postCell = p.source_url
-            ? `<a href="${esc(p.source_url)}" target="_blank" rel="noopener" class="mono">#${esc(p.id)}</a>`
-            : `<span class="mono">#${esc(p.id)}</span>`;
-          return `
-            <tr>
-              <td>${postCell}</td>
-              <td>${esc(formatDate(p.posted_at))}</td>
-              <td>${types}</td>
-              <td>${dates}</td>
-              <td><strong>${esc(p.entry_count)}</strong></td>
-              <td><span class="badge ${statusCls}">${esc(p.status)}</span></td>
-            </tr>
-          `;
-        })
-        .join("");
-    } catch {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Failed to load posts.</td></tr>';
-    }
-  }
+  // Wire UI events
+  document.getElementById("langMy").addEventListener("click", () => setLocale("my", true));
+  document.getElementById("langEn").addEventListener("click", () => setLocale("en", true));
+  document.getElementById("tabSearch").addEventListener("click", () => setActiveTab("search"));
+  document.getElementById("tabWatch").addEventListener("click", () => setActiveTab("watch"));
 
-  function formatShortDate(iso) {
-    if (!iso) return "";
-    try {
-      return new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" });
-    } catch {
-      return iso;
-    }
-  }
+  document.getElementById("toggleSearchIdBtn").addEventListener("click", () => {
+    searchIdOpen = !searchIdOpen;
+    document.getElementById("searchIdWrap").classList.toggle("hidden", !searchIdOpen);
+    document.getElementById("toggleSearchIdBtn").setAttribute("aria-expanded", String(searchIdOpen));
+    document.getElementById("toggleSearchIdBtn").textContent = searchIdOpen
+      ? t().searchIdToggleOpen
+      : t().searchIdToggleClosed;
+    if (searchIdOpen) document.getElementById("searchIdentifier").focus();
+  });
 
-  function renderMatchCard(item) {
-    const transition =
-      item.from_category && item.to_category ? ` · ${esc(item.from_category)} → ${esc(item.to_category)}` : "";
-    const listDate = item.list_date ? `List date: <strong>${esc(item.list_date)}</strong>` : "See source notice";
-    const postedDate = item.posted_at ? ` · Posted: ${esc(formatShortDate(item.posted_at))}` : "";
-    const idText = item.masked_identifier ? `<span class="mono">${esc(item.masked_identifier)}</span>` : "No ID listed";
-    const sourceLink = item.source_url
-      ? `<div class="result-meta"><a href="${esc(item.source_url)}" target="_blank" rel="noopener">View original post #${esc(item.post_id)} ↗</a></div>`
-      : "";
-    return `
-      <div class="result-item">
-        <div>
-          <div class="result-name">${esc(item.raw_name || item.name)}</div>
-          <div class="result-meta">${idText}${transition} · ${listDate}${postedDate}</div>
-          ${sourceLink}
-        </div>
-        <div>${typeBadge(item.list_type)}</div>
-      </div>
-    `;
-  }
-
-  async function runSearch(e) {
-    if (e) e.preventDefault();
-    const q = document.getElementById("searchName").value.trim();
-    const identifier = document.getElementById("searchIdentifier").value.trim();
-    const meta = document.getElementById("searchMeta");
-    const list = document.getElementById("searchResults");
-
-    const params = new URLSearchParams();
-    if (q) params.set("q", q);
-    if (identifier) params.set("identifier", identifier);
-    params.set("limit", "40");
-
-    meta.textContent = "Searching…";
-    try {
-      const res = await fetch(`/api/search?${params.toString()}`);
-      const data = await res.json();
-      const extra = data.masked_identifier_query ? ` (masked: ${data.masked_identifier_query})` : "";
-      meta.textContent = `${data.count} matching entr${data.count === 1 ? "y" : "ies"} found${extra}.`;
-      if (!data.results.length) {
-        list.innerHTML = '<div class="muted" style="padding:12px 0;">No matches in recently scanned posts yet. Subscribe on the left to get notified when your name shows up.</div>';
-        return;
-      }
-      list.innerHTML = data.results.map(renderMatchCard).join("");
-    } catch {
-      meta.textContent = "Search failed. Please try again.";
-    }
-  }
-
-  // Identifier mode toggle & segmented masked input
-  let idMode = "name_only";
-  const modeNameOnlyBtn = document.getElementById("modeNameOnly");
-  const modePartialBtn = document.getElementById("modePartialId");
-  const partialWrap = document.getElementById("partialIdWrap");
-  const prefixInput = document.getElementById("subIdPrefix");
-  const suffixInput = document.getElementById("subIdSuffix");
-  const maskPreview = document.getElementById("maskPreview");
-
-  const PREFIX_RE = /^[A-Z][A-Z0-9]\d{2}$/;
-  const SUFFIX_RE = /^\d{2}$/;
-
-  function updateIdPreview() {
-    maskPreview.classList.remove("valid", "invalid");
-    if (idMode === "name_only") {
-      maskPreview.textContent =
-        "Name-only alert — no ID details needed. You'll be notified whenever your name matches.";
-      return;
-    }
-
-    const prefix = prefixInput.value.trim().toUpperCase();
-    const suffix = suffixInput.value.trim();
-
-    if (!prefix && !suffix) {
-      maskPreview.innerHTML =
-        "Optional: enter first 2 letters + 2 digits (e.g. <code>AB12</code>) and last 2 digits (e.g. <code>56</code>), or switch back to Name only.";
-      return;
-    }
-
-    if (PREFIX_RE.test(prefix) && SUFFIX_RE.test(suffix)) {
-      maskPreview.classList.add("valid");
-      maskPreview.innerHTML =
-        `Will be saved as <strong class="mono">${esc(prefix)}**${esc(suffix)}</strong> — middle 2 digits are never collected or stored.`;
-      return;
-    }
-
-    maskPreview.classList.add("invalid");
-    if (prefix && !PREFIX_RE.test(prefix)) {
-      maskPreview.innerHTML =
-        "First box needs 2 letters + 2 digits (e.g. <code>AB12</code> or <code>A199</code>).";
-    } else {
-      maskPreview.innerHTML =
-        "Second box needs the last 2 digits (e.g. <code>56</code>).";
-    }
-  }
-
-  function setIdMode(nextMode) {
-    idMode = nextMode;
-    const isPartial = nextMode === "partial_id";
-    modeNameOnlyBtn.classList.toggle("active", !isPartial);
-    modeNameOnlyBtn.setAttribute("aria-checked", String(!isPartial));
-    modePartialBtn.classList.toggle("active", isPartial);
-    modePartialBtn.setAttribute("aria-checked", String(isPartial));
-    partialWrap.classList.toggle("hidden", !isPartial);
-    if (isPartial) {
-      prefixInput.focus();
-    }
-    updateIdPreview();
-  }
-
-  modeNameOnlyBtn.addEventListener("click", () => setIdMode("name_only"));
-  modePartialBtn.addEventListener("click", () => setIdMode("partial_id"));
-
-  prefixInput.addEventListener("input", () => {
-    const cleaned = prefixInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
-    prefixInput.value = cleaned;
-    if (cleaned.length === 4) {
-      suffixInput.focus();
-    }
+  document.getElementById("togglePartialIdBtn").addEventListener("click", () => {
+    partialIdOpen = !partialIdOpen;
+    document.getElementById("partialIdWrap").classList.toggle("hidden", !partialIdOpen);
+    document.getElementById("togglePartialIdBtn").setAttribute("aria-expanded", String(partialIdOpen));
+    document.getElementById("togglePartialIdBtn").textContent = partialIdOpen
+      ? t().partialIdToggleOpen
+      : t().partialIdToggleClosed;
+    if (partialIdOpen) document.getElementById("subIdPrefix").focus();
     updateIdPreview();
   });
 
+  const prefixInput = document.getElementById("subIdPrefix");
+  const suffixInput = document.getElementById("subIdSuffix");
+  prefixInput.addEventListener("input", () => {
+    const cleaned = prefixInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
+    prefixInput.value = cleaned;
+    if (cleaned.length === 4) suffixInput.focus();
+    updateIdPreview();
+  });
   prefixInput.addEventListener("paste", (e) => {
     const text = (e.clipboardData || window.clipboardData)?.getData("text") || "";
     const parsed = maskIdentifierPreview(text);
@@ -276,34 +597,52 @@
       updateIdPreview();
     }
   });
-
   suffixInput.addEventListener("input", () => {
     suffixInput.value = suffixInput.value.replace(/\D/g, "").slice(0, 2);
     updateIdPreview();
   });
-
   suffixInput.addEventListener("keydown", (e) => {
-    if (e.key === "Backspace" && suffixInput.value === "") {
-      prefixInput.focus();
-    }
+    if (e.key === "Backspace" && suffixInput.value === "") prefixInput.focus();
   });
 
-  // Subscribe form submission (Bot DM only)
+  document.getElementById("searchForm").addEventListener("submit", runSearch);
+  let searchDebounceTimer = null;
+  function handleLiveSearch() {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = window.setTimeout(() => {
+      const q = document.getElementById("searchName").value.trim();
+      const id = document.getElementById("searchIdentifier").value.trim();
+      if (!q && !id) {
+        lastSearchPayload = null;
+        document.getElementById("searchMeta").textContent = t().searchIdle;
+        document.getElementById("searchResults").innerHTML = "";
+        return;
+      }
+      if (q.length >= 2 || id.length >= 4) {
+        runSearch();
+      }
+    }, 250);
+  }
+  document.getElementById("searchName").addEventListener("input", handleLiveSearch);
+  document.getElementById("searchIdentifier").addEventListener("input", handleLiveSearch);
+
   document.getElementById("subscribeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const d = t();
     const btn = document.getElementById("subSubmitBtn");
+    const btnLabel = document.getElementById("subSubmitLabel");
     const box = document.getElementById("subResult");
-    box.className = "callout hidden";
+    box.className = "result-panel hidden";
+    lastSubscribeData = null;
 
     let identifierValue = null;
-    if (idMode === "partial_id") {
+    if (partialIdOpen) {
       const prefix = prefixInput.value.trim().toUpperCase();
       const suffix = suffixInput.value.trim();
       if (prefix || suffix) {
         if (!PREFIX_RE.test(prefix) || !SUFFIX_RE.test(suffix)) {
-          box.className = "callout callout-err";
-          box.textContent =
-            "Please enter both parts (e.g. AB12 and 56), or switch back to “Name only (no ID)”.";
+          box.className = "result-panel";
+          box.innerHTML = `<div class="error-box">${esc(d.errPartialIncomplete)}</div>`;
           return;
         }
         identifierValue = `${prefix}**${suffix}`;
@@ -319,7 +658,7 @@
     };
 
     btn.disabled = true;
-    btn.textContent = "Saving…";
+    btnLabel.textContent = d.subSavingBtn;
     try {
       const res = await fetch("/api/subscriptions", {
         method: "POST",
@@ -328,176 +667,28 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        const msg = typeof data.detail === "string" ? data.detail : "Please check your inputs and try again.";
-        box.className = "callout callout-err";
-        box.textContent = msg;
+        const msg = typeof data.detail === "string" ? data.detail : d.errGeneric;
+        box.className = "result-panel";
+        box.innerHTML = `<div class="error-box">${esc(msg)}</div>`;
         return;
       }
 
-      const idNote = data.masked_identifier
-        ? ` (ID saved as <span class="mono">${esc(data.masked_identifier)}</span>)`
-        : " (name-only alert)";
-
-      let pairingHtml = "";
-      if (data.bot_link_token) {
-        const linkCmd = `/link ${data.bot_link_token}`;
-        if (data.bot_deep_link && currentBotHandle) {
-          pairingHtml = `
-            <div class="activate-card">
-              <div class="activate-title">Final step — 1 tap left to activate alerts</div>
-              <ol class="activate-steps">
-                <li>Click the button below to open <strong>@${esc(currentBotHandle)}</strong>.</li>
-                <li>Tap <strong>Start</strong> in the chat — the bot will instantly reply to confirm your alert is active.</li>
-              </ol>
-              <a class="btn btn-primary btn-activate" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">Open @${esc(currentBotHandle)} &amp; Tap Start ↗</a>
-              <p class="bot-tip">
-                Inside <strong>@${esc(currentBotHandle)}</strong>, use the menu buttons anytime to search lists, watch another name, or manage your alerts.
-              </p>
-              <details class="manual-link-details">
-                <summary>Button didn't open? Connect manually</summary>
-                <div class="manual-link-body">
-                  <span>Send <code class="mono">${esc(linkCmd)}</code> to <strong>@${esc(currentBotHandle)}</strong></span>
-                  <button type="button" class="btn btn-outline btn-sm" id="copyLinkCmdBtn">Copy code</button>
-                </div>
-              </details>
-            </div>
-          `;
-        } else {
-          pairingHtml = `
-            <div class="link-box">
-              <div style="font-size:12.5px;color:#334155;line-height:1.45;">
-                Your alert is saved! Direct-message delivery isn't connected to an alert bot on this server yet — once connected, you'll get a one-click button here to activate DMs (reference code: <span class="mono">${esc(data.bot_link_token)}</span>).
-              </div>
-            </div>
-          `;
-        }
-      }
-
-      if (data.immediate_matches && data.immediate_matches.length > 0) {
-        const botHomeUrl =
-          currentBotHandle && currentBotDeepLinkBase
-            ? `${currentBotDeepLinkBase.replace(/\/+$/, "")}/${encodeURIComponent(currentBotHandle)}`
-            : "";
-        const postMatchNote =
-          data.status === "matched"
-            ? `<p style="margin:10px 0 0;font-size:13px;color:#166534;">
-                Your one-time alert matched right away — check the original post above!
-                ${botHomeUrl ? `<br /><a href="${esc(botHomeUrl)}" target="_blank" rel="noopener">Open @${esc(currentBotHandle)} to watch another name ↗</a>` : ""}
-               </p>`
-            : pairingHtml;
-        box.className = "callout callout-ok";
-        box.innerHTML = `
-          <strong>Match found!</strong>
-          <p style="margin:6px 0 10px;">
-            Alert saved for <strong>${esc(data.name)}</strong>${idNote} and matched in recently scanned posts:
-          </p>
-          <div class="results-list">${data.immediate_matches.map(renderMatchCard).join("")}</div>
-          ${postMatchNote}
-          <p style="margin:10px 0 0;font-size:12px;">
-            <a href="${esc(data.unsubscribe_url)}">Stop this alert</a>
-          </p>
-        `;
-      } else {
-        const deliveryNote = currentBotHandle
-          ? "Complete the step below to turn on instant direct-message alerts."
-          : "Your alert is saved and ready once bot alerts are connected.";
-        box.className = "callout callout-ok";
-        box.innerHTML = `
-          <strong>Alert created!</strong>
-          Watching <strong>${esc(currentSourceLabel)}</strong>
-          for <strong>${esc(data.name)}</strong>${idNote}. ${deliveryNote}
-          ${pairingHtml}
-          <div style="margin-top:8px;font-size:12px;"><a href="${esc(data.unsubscribe_url)}">Unsubscribe link</a></div>
-        `;
-      }
-
-      const copyBtn = document.getElementById("copyLinkCmdBtn");
-      if (copyBtn && data.bot_link_token) {
-        copyBtn.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(`/link ${data.bot_link_token}`);
-            copyBtn.textContent = "Copied!";
-          } catch {
-            copyBtn.textContent = `/link ${data.bot_link_token}`;
-          }
-        });
-      }
-
+      lastSubscribeData = data;
+      renderSubscribeSuccess(data);
       box.scrollIntoView({ behavior: "smooth", block: "nearest" });
       await loadHealth();
     } catch {
-      box.className = "callout callout-err";
-      box.textContent = "Network error while saving alert.";
+      box.className = "result-panel";
+      box.innerHTML = `<div class="error-box">${esc(d.errNetwork)}</div>`;
     } finally {
       btn.disabled = false;
-      btn.textContent = "Create Free Alert";
+      btnLabel.textContent = t().subSubmitBtn;
     }
   });
 
-  // Search form (submit + 250ms debounced type-as-you-go)
-  document.getElementById("searchForm").addEventListener("submit", runSearch);
-  let searchDebounceTimer = null;
-  function handleLiveSearchInput() {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = window.setTimeout(() => {
-      const q = document.getElementById("searchName").value.trim();
-      const id = document.getElementById("searchIdentifier").value.trim();
-      if (!q && !id) {
-        document.getElementById("searchMeta").textContent =
-          "Type at least 2 letters above to search across all indexed lists.";
-        document.getElementById("searchResults").innerHTML = "";
-        return;
-      }
-      if (q.length >= 2 || id.length >= 4) {
-        runSearch();
-      }
-    }, 250);
-  }
-  document.getElementById("searchName").addEventListener("input", handleLiveSearchInput);
-  document.getElementById("searchIdentifier").addEventListener("input", handleLiveSearchInput);
-
-  // Manual scan trigger
-  document.getElementById("scanNowBtn").addEventListener("click", async () => {
-    const btn = document.getElementById("scanNowBtn");
-    const box = document.getElementById("scanFeedback");
-    box.className = "callout hidden";
-
-    const headers = { "Content-Type": "application/json" };
-    if (requiresAdminKey) {
-      const key = window.prompt("Enter ADMIN_API_KEY to trigger a manual scan:");
-      if (!key) return;
-      headers["X-Admin-Key"] = key;
-    }
-
-    btn.disabled = true;
-    btn.textContent = "Scanning…";
-    try {
-      const res = await fetch("/api/scan", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ max_pages: 1 }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        box.className = "callout callout-err";
-        box.textContent = data.detail || "Scan failed.";
-        return;
-      }
-      box.className = data.status === "failed" ? "callout callout-err" : "callout callout-ok";
-      box.textContent =
-        `Scan ${data.status}: checked ${data.posts_checked} posts, processed ${data.images_processed} new images, ` +
-        `extracted ${data.entries_extracted} entries, found ${data.matches_found} matches.`;
-      await Promise.all([loadHealth(), loadPosts(), runSearch()]);
-    } catch {
-      box.className = "callout callout-err";
-      box.textContent = "Network error while triggering scan.";
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Run Scan Now";
-    }
-  });
-
-  // Initial load
+  // Boot
+  applyLocaleStrings();
   loadHealth();
-  loadPosts();
+  void currentBotDeepLinkBase;
+  void activeTab;
 })();

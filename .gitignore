@@ -32,6 +32,7 @@ data/
 *.jpeg
 *.png
 *.webp
+!app/static/img/*.webp
 samples/
 scratch/
 

@@ -22,6 +22,7 @@ __pycache__/
 *.jpeg
 *.png
 *.webp
+!app/static/img/*.webp
 README.md
 pyproject.toml
 requirements.txt
