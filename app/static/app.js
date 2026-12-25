@@ -9,6 +9,8 @@
 
   let requiresAdminKey = false;
   let currentSourceLabel = "Document Feed";
+  let currentBotHandle = "";
+  let notifyChannel = "bot_dm";
 
   const esc = (str) =>
     String(str ?? "")
@@ -59,9 +61,10 @@
       const data = await res.json();
       requiresAdminKey = Boolean(data.requires_admin_key);
       currentSourceLabel = data.source_label || "Document Feed";
+      currentBotHandle = data.bot_handle || "";
       document.getElementById("pillSource").textContent = data.source_configured
         ? `Watching ${currentSourceLabel}`
-        : `${currentSourceLabel} (not configured)`;
+        : `Watching ${currentSourceLabel}`;
       const days = Math.round(data.scan_interval_hours / 24);
       document.getElementById("pillCadence").textContent =
         days === 1 ? "Checks daily" : `Checks every ${days} days`;
@@ -75,9 +78,7 @@
           `Last scan: ${formatDate(s.finished_at || s.started_at)} (${s.status}) · ` +
           `${s.images_processed} images, ${s.entries_extracted} entries extracted`;
       } else {
-        lastScanEl.textContent = data.source_configured
-          ? "No scans completed yet. Click “Run Scan Now” to index recent posts."
-          : "Set SOURCE_FEED_URL in .env to enable automated feed scanning.";
+        lastScanEl.textContent = "No scans completed yet. Check back after the next scheduled scan.";
       }
     } catch {
       document.getElementById("pillIndexed").textContent = "Status unavailable";
@@ -161,7 +162,7 @@
       const extra = data.masked_identifier_query ? ` (masked: ${data.masked_identifier_query})` : "";
       meta.textContent = `${data.count} matching entr${data.count === 1 ? "y" : "ies"} found${extra}.`;
       if (!data.results.length) {
-        list.innerHTML = '<div class="muted" style="padding:12px 0;">No matches in recently scanned posts yet. Subscribe on the left to get emailed when your name shows up.</div>';
+        list.innerHTML = '<div class="muted" style="padding:12px 0;">No matches in recently scanned posts yet. Subscribe on the left to get notified when your name shows up.</div>';
         return;
       }
       list.innerHTML = data.results.map(renderMatchCard).join("");
@@ -265,6 +266,30 @@
     }
   });
 
+  // Delivery channel toggle (Bot DM default vs Email)
+  const modeBotBtn = document.getElementById("modeChannelBot");
+  const modeEmailBtn = document.getElementById("modeChannelEmail");
+  const emailWrap = document.getElementById("emailFieldWrap");
+  const emailInput = document.getElementById("subEmail");
+  const channelHelper = document.getElementById("channelHelper");
+
+  function setChannelMode(nextChannel) {
+    notifyChannel = nextChannel;
+    const isEmail = nextChannel === "email";
+    modeBotBtn.classList.toggle("active", !isEmail);
+    modeBotBtn.setAttribute("aria-checked", String(!isEmail));
+    modeEmailBtn.classList.toggle("active", isEmail);
+    modeEmailBtn.setAttribute("aria-checked", String(isEmail));
+    emailWrap.classList.toggle("hidden", !isEmail);
+    emailInput.required = isEmail;
+    channelHelper.innerHTML = isEmail
+      ? "We'll send an alert to your email address when your name matches."
+      : "No email needed — after saving, connect once with a single <code>/link</code> code to receive free direct-message alerts.";
+  }
+
+  modeBotBtn.addEventListener("click", () => setChannelMode("bot_dm"));
+  modeEmailBtn.addEventListener("click", () => setChannelMode("email"));
+
   // Subscribe form submission
   document.getElementById("subscribeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -287,10 +312,18 @@
       }
     }
 
+    const emailVal = notifyChannel === "email" ? emailInput.value.trim() : null;
+    if (notifyChannel === "email" && !emailVal) {
+      box.className = "callout callout-err";
+      box.textContent = "Please enter an email address or switch to Bot DM.";
+      return;
+    }
+
     const payload = {
       name: document.getElementById("subName").value.trim(),
       identifier: identifierValue,
-      email: document.getElementById("subEmail").value.trim(),
+      notify_channel: notifyChannel,
+      email: emailVal,
       notify_once: document.getElementById("subNotifyOnce").checked,
     };
 
@@ -314,6 +347,27 @@
         ? ` (ID saved as <span class="mono">${esc(data.masked_identifier)}</span>)`
         : " (name-only alert)";
 
+      let pairingHtml = "";
+      if (data.notify_channel === "bot_dm" && data.bot_link_token) {
+        const linkCmd = `/link ${data.bot_link_token}`;
+        const botTarget = currentBotHandle ? ` to <strong>@${esc(currentBotHandle)}</strong>` : " to your alert bot";
+        const deepLinkBtn = data.bot_deep_link
+          ? `<a class="btn btn-primary btn-sm" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">Open Bot &amp; Connect</a>`
+          : "";
+        pairingHtml = `
+          <div class="link-box">
+            <div>
+              <div style="font-size:12px;color:#475569;">Send this once${botTarget} to start receiving free DMs:</div>
+              <span class="link-code mono">${esc(linkCmd)}</span>
+            </div>
+            <div class="link-actions">
+              <button type="button" class="btn btn-outline btn-sm" id="copyLinkCmdBtn">Copy code</button>
+              ${deepLinkBtn}
+            </div>
+          </div>
+        `;
+      }
+
       if (data.immediate_matches && data.immediate_matches.length > 0) {
         box.className = "callout callout-ok";
         box.innerHTML = `
@@ -322,27 +376,44 @@
             Alert saved for <strong>${esc(data.name)}</strong>${idNote} and matched in recently scanned posts:
           </p>
           <div class="results-list">${data.immediate_matches.map(renderMatchCard).join("")}</div>
+          ${pairingHtml}
           <p style="margin:10px 0 0;font-size:12px;">
-            Notification status: <strong>${esc(data.immediate_matches[0].notification_status)}</strong> ·
-            <a href="${esc(data.unsubscribe_url)}">Unsubscribe</a>
+            <a href="${esc(data.unsubscribe_url)}">Stop this alert</a>
           </p>
         `;
       } else {
+        const deliveryNote = data.notify_channel === "bot_dm"
+          ? "Connect the bot below to receive instant direct messages."
+          : `We'll email <strong>${esc(data.email)}</strong> when it appears.`;
         box.className = "callout callout-ok";
         box.innerHTML = `
-          <strong>Alert activated!</strong>
-          We are now watching <strong>${esc(currentSourceLabel)}</strong>
-          for <strong>${esc(data.name)}</strong>${idNote} and will email <strong>${esc(data.email)}</strong> when it appears.
-          <div style="margin-top:6px;font-size:12px;"><a href="${esc(data.unsubscribe_url)}">Unsubscribe link</a></div>
+          <strong>Alert created!</strong>
+          Watching <strong>${esc(currentSourceLabel)}</strong>
+          for <strong>${esc(data.name)}</strong>${idNote}. ${deliveryNote}
+          ${pairingHtml}
+          <div style="margin-top:8px;font-size:12px;"><a href="${esc(data.unsubscribe_url)}">Unsubscribe link</a></div>
         `;
       }
+
+      const copyBtn = document.getElementById("copyLinkCmdBtn");
+      if (copyBtn && data.bot_link_token) {
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(`/link ${data.bot_link_token}`);
+            copyBtn.textContent = "Copied!";
+          } catch {
+            copyBtn.textContent = `/link ${data.bot_link_token}`;
+          }
+        });
+      }
+
       await loadHealth();
     } catch {
       box.className = "callout callout-err";
-      box.textContent = "Network error while saving subscription.";
+      box.textContent = "Network error while saving alert.";
     } finally {
       btn.disabled = false;
-      btn.textContent = "Subscribe for Alerts";
+      btn.textContent = "Create Free Alert";
     }
   });
 

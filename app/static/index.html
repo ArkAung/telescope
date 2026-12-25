@@ -25,11 +25,11 @@
   </header>
 
   <main class="container main-grid">
-    <!-- Primary Card: Subscribe for Email Alerts -->
+    <!-- Primary Card: Subscribe for Instant Alerts -->
     <section class="card card-primary">
       <div class="card-header">
-        <h2>Get Email Alerts</h2>
-        <p class="muted">Enter your English name and email to get notified when your name appears. Adding a partial ID is completely optional.</p>
+        <h2>Get Match Alerts</h2>
+        <p class="muted">Enter your English name and choose free instant Bot DM alerts (recommended) or optional email. Adding a partial ID is completely optional.</p>
       </div>
 
       <form id="subscribeForm" class="form-stack" novalidate>
@@ -72,7 +72,7 @@
             </button>
           </div>
           <p class="field-helper">
-            You only need your name and email. Adding a partial ID (first 2 letters + 2 digits and last 2 digits, e.g. <code>AB12**56</code>) helps avoid false alerts if others share your name.
+            You only need your name. Adding a partial ID (first 2 letters + 2 digits and last 2 digits, e.g. <code>AB12**56</code>) helps avoid false alerts if others share your name.
           </p>
 
           <div id="partialIdWrap" class="id-segmented-wrap hidden">
@@ -117,6 +117,35 @@
         </div>
 
         <div class="field">
+          <span class="field-label" id="channelModeLabel">Alert Delivery</span>
+          <div class="mode-toggle" role="radiogroup" aria-labelledby="channelModeLabel">
+            <button
+              type="button"
+              class="mode-btn active"
+              id="modeChannelBot"
+              data-channel="bot_dm"
+              role="radio"
+              aria-checked="true"
+            >
+              Bot DM (Free, Instant)
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              id="modeChannelEmail"
+              data-channel="email"
+              role="radio"
+              aria-checked="false"
+            >
+              Email
+            </button>
+          </div>
+          <p class="field-helper" id="channelHelper">
+            No email needed — after saving, connect once with a single <code>/link</code> code to receive free direct-message alerts.
+          </p>
+        </div>
+
+        <div class="field hidden" id="emailFieldWrap">
           <label for="subEmail">Email Address</label>
           <input
             id="subEmail"
@@ -124,7 +153,6 @@
             type="email"
             placeholder="you@example.com"
             autocomplete="email"
-            required
           />
         </div>
 
@@ -134,7 +162,7 @@
         </label>
 
         <button type="submit" class="btn btn-primary" id="subSubmitBtn">
-          Subscribe for Alerts
+          Create Free Alert
         </button>
       </form>
 

@@ -227,8 +227,39 @@ a:hover {
   margin-top: 4px;
 }
 
+.field.hidden,
 .id-segmented-wrap.hidden {
   display: none;
+}
+
+.link-box {
+  margin-top: 10px;
+  background: #ffffff;
+  border: 1px solid #86efac;
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.link-code {
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.btn-sm {
+  font-size: 12.5px;
+  padding: 6px 12px;
 }
 
 .id-segmented {
