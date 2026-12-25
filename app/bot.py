@@ -221,7 +221,7 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
         "",
         "Tap a button below to get started:",
         f"• {b['search']} — check if a name is already on an indexed list",
-        f"• {b['watch']} — get a free alert here when a name appears",
+        f"• {b['watch']} — get an alert here when a name appears",
         f"• {b['list']} — view your active alerts",
         f"• {b['stop']} — pause all active alerts",
     ])
