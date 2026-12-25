@@ -1,0 +1,86 @@
+"""Zero-dependency security helpers: constant-time verifier auth and bounded rate limiting."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import math
+import time
+from collections import deque
+from collections.abc import Mapping
+
+
+def verify_secret(
+    provided: str | None,
+    plain_secret: str | None = None,
+    expected_sha256: str | None = None,
+) -> bool:
+    """Verify a presented secret in constant time against plaintext or a SHA-256 hex digest."""
+    if not provided:
+        return False
+    plain = (plain_secret or "").strip()
+    if plain and hmac.compare_digest(provided, plain):
+        return True
+    digest_target = (expected_sha256 or "").strip().lower()
+    if digest_target:
+        actual = hashlib.sha256(provided.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(actual, digest_target)
+    return False
+
+
+def get_client_ip(headers: Mapping[str, str], fallback_host: str | None) -> str:
+    """Extract the originating client IP from X-Forwarded-For or socket metadata."""
+    xff = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
+    if xff:
+        first = xff.split(",", 1)[0].strip()
+        if first:
+            return first
+    return fallback_host or "unknown"
+
+
+class SlidingWindowLimiter:
+    """Bounded in-memory per-(bucket, client_ip) sliding-window rate limiter."""
+
+    def __init__(self, max_keys: int = 5000) -> None:
+        self._max_keys = max(100, max_keys)
+        self._buckets: dict[tuple[str, str], deque[float]] = {}
+
+    def check(
+        self,
+        bucket: str,
+        key: str,
+        limit: int,
+        window_seconds: int,
+    ) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        cutoff = now - float(window_seconds)
+        composite = (bucket, key)
+
+        dq = self._buckets.get(composite)
+        if dq is None:
+            if len(self._buckets) >= self._max_keys:
+                self._prune(now)
+            dq = deque()
+            self._buckets[composite] = dq
+
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+        if len(dq) >= limit:
+            retry_after = max(1, math.ceil((dq[0] + float(window_seconds)) - now))
+            return False, retry_after
+
+        dq.append(now)
+        return True, 0
+
+    def _prune(self, now: float) -> None:
+        stale_cutoff = now - 600.0
+        stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= stale_cutoff]
+        for k in stale:
+            self._buckets.pop(k, None)
+        if len(self._buckets) >= self._max_keys:
+            # Drop oldest inserted keys until under cap
+            excess = len(self._buckets) - (self._max_keys // 2)
+            for k in list(self._buckets.keys())[:excess]:
+                self._buckets.pop(k, None)

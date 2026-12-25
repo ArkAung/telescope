@@ -825,6 +825,11 @@ body {
   text-align: center;
 }
 
+.simple-page-wrap {
+  max-width: 520px;
+  margin: 80px auto;
+}
+
 /* Footer */
 .footer {
   padding: 8px 0 36px;

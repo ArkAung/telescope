@@ -333,4 +333,112 @@ def test_ingest_state_backfill_message_url_and_multitoken_search(tmp_path: Path)
     assert item["raw_name"] == "ALPHABETAGAMMA"
     assert item["source_url"] == "https://example.com/posts/905?single"
     assert item["list_date"] == "31-12-2026"
+    assert "raw_identifier" not in item
+    assert "image_sha256" not in item
+
+
+def test_security_headers_and_docs_disabled(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    home = client.get("/")
+    assert home.status_code == 200
+    assert home.headers["x-content-type-options"] == "nosniff"
+    assert home.headers["x-frame-options"] == "DENY"
+    assert home.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "camera=()" in home.headers["permissions-policy"]
+    csp = home.headers["content-security-policy"]
+    assert "default-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert "frame-ancestors 'none'" in csp
+
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+
+
+def test_sha256_admin_and_webhook_verifiers(tmp_path: Path) -> None:
+    import hashlib
+
+    raw_admin = "admin-token-test-value"
+    raw_hook = "hook-token-test-value"
+    settings = Settings(
+        data_dir=str(tmp_path),
+        source_feed_url="",
+        source_label="Sample Feed",
+        storage_backend="sqlite",
+        enable_scheduler=False,
+        admin_api_key_sha256=hashlib.sha256(raw_admin.encode("utf-8")).hexdigest(),
+        bot_webhook_secret_sha256=hashlib.sha256(raw_hook.encode("utf-8")).hexdigest(),
+    )
+    db = Database(settings.db_path)
+    client = TestClient(create_app(settings=settings, db=db))
+
+    assert client.get("/api/health").json()["requires_admin_key"] is True
+    assert client.get("/api/ingest/state").status_code == 401
+    assert client.get("/api/ingest/state", headers={"X-Admin-Key": "wrong"}).status_code == 401
+    assert client.get("/api/ingest/state", headers={"X-Admin-Key": raw_admin}).status_code == 200
+
+    payload = {"message": {"chat": {"id": 42}, "text": "/start"}}
+    assert client.post("/api/bot/webhook", json=payload).status_code == 401
+    assert client.post("/api/bot/webhook", headers={"X-Bot-Webhook-Secret": "bad"}, json=payload).status_code == 401
+    ok = client.post("/api/bot/webhook", headers={"X-Bot-Webhook-Secret": raw_hook}, json=payload)
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+
+
+def test_search_blocks_empty_dump_and_strips_raw_identifier(tmp_path: Path) -> None:
+    client, db = _make_client(tmp_path)
+    db.upsert_post(
+        post_id=910,
+        source_name="sample",
+        source_url="https://example.com/posts/910",
+        posted_at="2026-12-20T09:00:00+00:00",
+        caption="List",
+        context_caption="List",
+        photo_count=1,
+        doc_count=0,
+        status="processed",
+    )
+    db.replace_post_image_entries(
+        post_id=910,
+        image_index=0,
+        image_url="https://example.com/img910.jpg",
+        doc_type="dated_id_table",
+        list_date="30-12-2026",
+        ocr_engine="rapidocr",
+        entries=[
+            {
+                "row_number": 1,
+                "raw_name": "JANE DOE",
+                "normalized_name": "JANE DOE",
+                "raw_identifier": "AB123456",
+                "masked_identifier": "AB12**56",
+                "list_date": "30-12-2026",
+                "list_type": "dated_id_table",
+                "confidence": 0.99,
+            }
+        ],
+    )
+
+    assert client.get("/api/search", params={"q": ""}).json()["count"] == 0
+    assert client.get("/api/search", params={"q": "J"}).json()["count"] == 0
+    res = client.get("/api/search", params={"q": "JANE"}).json()
+    assert res["count"] == 1
+    assert res["results"][0]["masked_identifier"] == "AB12**56"
+    assert "raw_identifier" not in res["results"][0]
+    assert "AB123456" not in str(res)
+
+
+def test_rate_limiting_returns_429(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    statuses = []
+    for _ in range(12):
+        r = client.post(
+            "/api/subscriptions",
+            json={"name": "Alex Morgan", "notify_channel": "bot_dm"},
+        )
+        statuses.append(r.status_code)
+    assert statuses[:10] == [201] * 10
+    assert statuses[10] == 429
+    assert statuses[11] == 429
+    assert "retry-after" in r.headers
+
 

@@ -58,7 +58,19 @@ class Settings(BaseSettings):
     # Web app / security
     base_url: str = "http://localhost:8000"
     admin_api_key: str | None = None
+    admin_api_key_sha256: str | None = None
+    bot_webhook_secret_sha256: str | None = None
+    enable_api_docs: bool = False
+    rate_limit_enabled: bool = True
     enable_scheduler: bool = True
+
+    @property
+    def has_admin_auth(self) -> bool:
+        return bool((self.admin_api_key or "").strip() or (self.admin_api_key_sha256 or "").strip())
+
+    @property
+    def has_webhook_auth(self) -> bool:
+        return bool((self.bot_webhook_secret or "").strip() or (self.bot_webhook_secret_sha256 or "").strip())
 
     @property
     def db_path(self) -> Path:

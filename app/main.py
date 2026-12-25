@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from app.config import Settings, get_settings
 from app.matcher import normalize_identifier, normalize_name
 from app.pipeline import ingest_posts, match_and_notify_for_entries, run_scan
 from app.scheduler import ScanScheduler
+from app.security import SlidingWindowLimiter, get_client_ip, verify_secret
 from app.storage import create_database
 
 logging.basicConfig(
@@ -27,6 +29,33 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_PUBLIC_ENTRY_FIELDS = (
+    "id",
+    "post_id",
+    "image_index",
+    "row_number",
+    "raw_name",
+    "masked_identifier",
+    "from_category",
+    "to_category",
+    "list_date",
+    "list_type",
+    "source_url",
+    "posted_at",
+)
 
 
 class SubscriptionRequest(BaseModel):
@@ -75,7 +104,7 @@ class IngestPostPayload(BaseModel):
 
 
 class IngestRequest(BaseModel):
-    posts: list[IngestPostPayload] = Field(default_factory=list)
+    posts: list[IngestPostPayload] = Field(default_factory=list, max_length=50)
     notify: bool = True
 
 
@@ -89,10 +118,65 @@ def _build_bot_deep_link(cfg: Settings, link_token: str | None) -> str | None:
     return None
 
 
+def _sanitize_public_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: entry.get(k) for k in _PUBLIC_ENTRY_FIELDS}
+
+
+def _require_admin(cfg: Settings, provided: str | None) -> None:
+    if cfg.has_admin_auth:
+        if not verify_secret(provided, cfg.admin_api_key, cfg.admin_api_key_sha256):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        return
+    if os.environ.get("K_SERVICE"):
+        raise HTTPException(status_code=503, detail="Admin authentication is not configured.")
+
+
+def _require_webhook_auth(cfg: Settings, request: Request) -> None:
+    if not cfg.has_webhook_auth:
+        return
+    provided = request.headers.get(cfg.bot_webhook_header)
+    if not verify_secret(provided, cfg.bot_webhook_secret, cfg.bot_webhook_secret_sha256):
+        raise HTTPException(status_code=401, detail="Invalid webhook secret.")
+
+
+def _enforce_rate_limit(
+    limiter: SlidingWindowLimiter,
+    cfg: Settings,
+    request: Request,
+    bucket: str,
+    limit: int,
+    window_seconds: int = 60,
+) -> None:
+    if not cfg.rate_limit_enabled:
+        return
+    client_host = request.client.host if request.client else None
+    client_ip = get_client_ip(request.headers, client_host)
+    allowed, retry_after = limiter.check(bucket, client_ip, limit=limit, window_seconds=window_seconds)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please slow down and try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _enforce_max_body(request: Request, max_bytes: int) -> None:
+    raw_len = request.headers.get("content-length")
+    if not raw_len:
+        return
+    try:
+        content_len = int(raw_len)
+    except ValueError:
+        return
+    if content_len > max_bytes:
+        raise HTTPException(status_code=413, detail="Request payload too large.")
+
+
 def create_app(settings: Settings | None = None, db: Any | None = None) -> FastAPI:
     cfg = settings or get_settings()
     database = db or create_database(cfg)
     scheduler = ScanScheduler(cfg, database)
+    limiter = SlidingWindowLimiter()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -105,11 +189,29 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     app = FastAPI(
         title="Telescope — Document Image List Alerts",
         version="0.2.0",
+        docs_url="/docs" if cfg.enable_api_docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if cfg.enable_api_docs else None,
         lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.db = database
     app.state.scheduler = scheduler
+    app.state.limiter = limiter
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = _CSP_POLICY
+        proto = request.headers.get("x-forwarded-proto", "").lower()
+        if request.url.scheme == "https" or proto == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -142,17 +244,21 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             "scan_interval_hours": cfg_.scan_interval_hours,
             "ocr_provider": cfg_.effective_ocr_provider,
             "email_provider": cfg_.email_provider,
-            "requires_admin_key": bool(cfg_.admin_api_key),
+            "requires_admin_key": cfg_.has_admin_auth,
             "next_scan_at": app.state.scheduler.next_run_at,
             **stats,
         }
 
     @app.post("/api/subscriptions", status_code=201)
     async def create_subscription(
+        request: Request,
         payload: SubscriptionRequest,
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
+        _enforce_max_body(request, 16_384)
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "subscribe", limit=10, window_seconds=60)
+
         norm_name = normalize_name(payload.name)
         masked_id = None
         if payload.identifier and payload.identifier.strip():
@@ -204,9 +310,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/unsubscribe")
     async def api_unsubscribe(
+        request: Request,
         token: str = Query(..., min_length=8),
         db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
         updated = db_.unsubscribe_by_token(token)
         if not updated:
             raise HTTPException(status_code=404, detail="Subscription token not found.")
@@ -218,10 +327,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
     async def unsubscribe_page(
+        request: Request,
         token: str = Query(..., min_length=8),
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> HTMLResponse:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
         safe_app_name = html.escape(cfg_.app_name)
         updated = db_.unsubscribe_by_token(token)
         if not updated:
@@ -243,17 +354,27 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.get("/api/search")
     async def search(
+        request: Request,
         q: str = Query(default="", max_length=100),
         identifier: str = Query(default="", max_length=30),
-        limit: int = Query(default=50, ge=1, le=200),
+        limit: int = Query(default=25, ge=1, le=30),
         db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "search", limit=60, window_seconds=60)
+
         masked = None
         if identifier.strip():
             masked = normalize_identifier(identifier)
             if not masked:
                 return {"results": [], "masked_identifier_query": None, "count": 0}
-        results = db_.search_entries(query=q.strip(), masked_identifier=masked, limit=limit)
+
+        cleaned_q = q.strip()
+        if len(cleaned_q) < 2 and not masked:
+            return {"results": [], "masked_identifier_query": None, "count": 0}
+
+        raw_results = db_.search_entries(query=cleaned_q, masked_identifier=masked, limit=limit)
+        results = [_sanitize_public_entry(r) for r in raw_results]
         return {
             "results": results,
             "masked_identifier_query": masked,
@@ -273,10 +394,10 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        if cfg_.bot_webhook_secret:
-            provided = request.headers.get(cfg_.bot_webhook_header)
-            if provided != cfg_.bot_webhook_secret:
-                raise HTTPException(status_code=401, detail="Invalid webhook secret.")
+        _enforce_max_body(request, 65_536)
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "webhook", limit=120, window_seconds=60)
+        _require_webhook_auth(cfg_, request)
+
         payload = await request.json()
         res = await handle_bot_update_rich(cfg_, db_, payload)
         if res is None:
@@ -303,19 +424,19 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
-            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        _require_admin(cfg_, x_admin_key)
         return db_.get_ingest_state()
 
     @app.post("/api/ingest")
     async def ingest(
+        request: Request,
         payload: IngestRequest,
         x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
-            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        _enforce_max_body(request, 10_485_760)
+        _require_admin(cfg_, x_admin_key)
         return await ingest_posts(
             cfg_,
             db_,
@@ -330,8 +451,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         db_: Any = Depends(get_db),
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
-        if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
-            raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
+        _require_admin(cfg_, x_admin_key)
         if not cfg_.source_feed_url.strip():
             raise HTTPException(
                 status_code=400,
@@ -367,8 +487,8 @@ def _simple_page(title: str, body_html: str) -> str:
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <main class="container" style="max-width:520px;margin:80px auto;">
-    <section class="card">{body_html}</section>
+  <main class="container simple-page-wrap">
+    <section class="main-card">{body_html}</section>
   </main>
 </body>
 </html>"""

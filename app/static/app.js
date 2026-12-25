@@ -167,6 +167,12 @@
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&#39;");
 
+  const safeHref = (url) => {
+    if (typeof url !== "string") return "";
+    const trimmed = url.trim();
+    return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+  };
+
   const PREFIX_RE = /^[A-Z][A-Z0-9]\d{2}$/;
   const SUFFIX_RE = /^\d{2}$/;
 
@@ -309,8 +315,9 @@
     const catVal =
       item.from_category && item.to_category ? `${item.from_category} → ${item.to_category}` : "";
 
-    const verifyBtn = item.source_url
-      ? `<a class="btn btn-green" href="${esc(item.source_url)}" target="_blank" rel="noopener">${esc(d.verifyBtn)} ↗</a>`
+    const safeSourceUrl = safeHref(item.source_url);
+    const verifyBtn = safeSourceUrl
+      ? `<a class="btn btn-green" href="${esc(safeSourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.verifyBtn)} ↗</a>`
       : "";
 
     return `
@@ -471,7 +478,8 @@
 
     let actionHtml = "";
     let subText = d.celebrateSubNoBot(data.name, idNote);
-    if (data.bot_deep_link && currentBotHandle) {
+    const safeBotLink = safeHref(data.bot_deep_link);
+    if (safeBotLink && currentBotHandle) {
       subText = d.celebrateSub(data.name, idNote);
       const linkCmd = `/link ${data.bot_link_token}`;
       actionHtml = `
@@ -480,7 +488,7 @@
           <li>${esc(d.celebrateStep2)}</li>
         </ol>
         <div class="activate-actions">
-          <a class="btn btn-green btn-full" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">${esc(d.openBotBtn(currentBotHandle))} ↗</a>
+          <a class="btn btn-green btn-full" href="${esc(safeBotLink)}" target="_blank" rel="noopener noreferrer">${esc(d.openBotBtn(currentBotHandle))} ↗</a>
           <button type="button" class="btn btn-ghost btn-full" id="backToSearchBtn">${esc(d.backToSearchBtn)}</button>
         </div>
         <details class="manual-link-details">
