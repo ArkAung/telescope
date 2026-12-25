@@ -489,3 +489,21 @@ def test_ingest_empty_heartbeat_updates_last_scan(tmp_path: Path) -> None:
     assert health["last_scan"]["posts_checked"] == 0
 
 
+def test_resource_exhausted_returns_503_with_security_headers(tmp_path: Path) -> None:
+    class ResourceExhausted(Exception):
+        pass
+
+    client, db = _make_client(tmp_path)
+
+    def _boom() -> dict[str, object]:
+        raise ResourceExhausted("daily read quota exceeded")
+
+    db.get_stats = _boom  # type: ignore[method-assign]
+    res = client.get("/api/health")
+    assert res.status_code == 503
+    assert res.headers.get("retry-after") == "300"
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("x-frame-options") == "DENY"
+    assert "quota" in res.json()["detail"].lower()
+
+

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -201,7 +201,19 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            if type(exc).__name__ == "ResourceExhausted":
+                response = JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "Service temporarily busy (database daily quota reached). Please try again later."
+                    },
+                    headers={"Retry-After": "300"},
+                )
+            else:
+                raise
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
