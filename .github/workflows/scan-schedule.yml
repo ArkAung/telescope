@@ -45,7 +45,7 @@ jobs:
           ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
           BOT_API_BASE_URL: ${{ secrets.BOT_API_BASE_URL }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          OCR_PROVIDER: ${{ secrets.OCR_PROVIDER }}
+          OCR_PROVIDER: ${{ secrets.OCR_PROVIDER || 'rapidocr' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -z "$TELESCOPE_URL" ] || [ -z "$SOURCE_FEED_URL" ]; then
