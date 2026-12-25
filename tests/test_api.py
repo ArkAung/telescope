@@ -214,7 +214,10 @@ def test_ingest_and_bot_webhook_security(tmp_path: Path) -> None:
         json={"message": {"chat": {"id": 998877}, "text": "/search TAYLOR"}},
     )
     assert hook.status_code == 200
-    assert "TAYLOR KIM" in hook.json()["reply"]
+    hook_body = hook.json()
+    assert "TAYLOR KIM" in hook_body["reply"]
+    assert hook_body["method"] == "sendMessage"
+    assert hook_body["chat_id"] == 998877
 
 
 def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
@@ -239,3 +242,12 @@ def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
     assert denied.status_code == 401
     bad_key = client.post("/api/scan", headers={"X-Admin-Key": "wrong"})
     assert bad_key.status_code == 401
+
+
+def test_scan_disabled_message_when_source_unset(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    resp = client.post("/api/scan")
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert "Direct server scanning is disabled" in detail
+    assert "SOURCE_FEED_URL" not in detail

@@ -273,7 +273,18 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         payload = await request.json()
         chat_id, reply = await handle_bot_update(cfg_, db_, payload)
         if chat_id and reply:
-            await send_bot_dm(cfg_, chat_id, reply)
+            if cfg_.bot_token:
+                await send_bot_dm(cfg_, chat_id, reply)
+                return {"ok": True, "reply": reply}
+            chat_target: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+            return {
+                "ok": True,
+                "reply": reply,
+                "method": "sendMessage",
+                "chat_id": chat_target,
+                "text": reply,
+                "disable_web_page_preview": True,
+            }
         return {"ok": True, "reply": reply}
 
     @app.post("/api/ingest")
@@ -297,7 +308,10 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         if cfg_.admin_api_key and x_admin_key != cfg_.admin_api_key:
             raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key header.")
         if not cfg_.source_feed_url.strip():
-            raise HTTPException(status_code=400, detail="SOURCE_FEED_URL is not configured.")
+            raise HTTPException(
+                status_code=400,
+                detail="Direct server scanning is disabled; updates are synced automatically by the scheduled scanner.",
+            )
         req = payload or ScanRequest()
         summary = await run_scan(
             cfg_,

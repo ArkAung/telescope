@@ -227,9 +227,10 @@ a:hover {
   margin-top: 4px;
 }
 
+.hidden,
 .field.hidden,
 .id-segmented-wrap.hidden {
-  display: none;
+  display: none !important;
 }
 
 .link-box {

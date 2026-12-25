@@ -82,7 +82,7 @@ async def _scan_and_ingest(
     if admin_key:
         headers["X-Admin-Key"] = admin_key
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=180.0) as client:
         resp = await client.post(
             f"{ingest_url.rstrip('/')}/api/ingest",
             headers=headers,

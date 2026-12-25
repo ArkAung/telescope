@@ -77,13 +77,13 @@ class FirestoreDatabase:
         posted_at = post_data.get("postedAt")
 
         # Delete previous entries for this (post_id, image_index)
-        existing_query = (
-            self.entries.where(filter=FieldFilter("postId", "==", int(post_id)))
-            .where(filter=FieldFilter("imageIndex", "==", int(image_index)))
-        )
+        # Query by single field to avoid requiring a composite index.
+        existing_query = self.entries.where(filter=FieldFilter("postId", "==", int(post_id)))
         batch = self.client.batch()
         ops = 0
         for snap in existing_query.stream():
+            if int((snap.to_dict() or {}).get("imageIndex", -1)) != int(image_index):
+                continue
             batch.delete(snap.reference)
             ops += 1
             if ops >= 400:
@@ -239,7 +239,7 @@ class FirestoreDatabase:
             base_query = base_query.where(
                 filter=FieldFilter("maskedIdentifier", "==", masked_identifier.upper().strip())
             )
-        candidates = [self._entry_to_dict(d.id, d.to_dict() or {}) for d in base_query.limit(2000).stream()]
+        candidates = [self._entry_to_dict(d.id, d.to_dict() or {}) for d in base_query.limit(5000).stream()]
         if query:
             q_norm = " ".join(query.upper().split())
             q_compact = q_norm.replace(" ", "")
@@ -303,19 +303,19 @@ class FirestoreDatabase:
         return self._sub_to_dict(snap.id, data)
 
     def list_subscriptions_by_chat_id(self, chat_id: str) -> list[dict[str, Any]]:
-        query = (
-            self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
-            .where(filter=FieldFilter("status", "==", "active"))
-        )
-        return [self._sub_to_dict(d.id, d.to_dict() or {}) for d in query.stream()]
+        query = self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
+        return [
+            self._sub_to_dict(d.id, d.to_dict() or {})
+            for d in query.stream()
+            if (d.to_dict() or {}).get("status") == "active"
+        ]
 
     def unsubscribe_by_chat_id(self, chat_id: str) -> int:
-        query = (
-            self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
-            .where(filter=FieldFilter("status", "==", "active"))
-        )
+        query = self.subscriptions.where(filter=FieldFilter("botChatId", "==", str(chat_id)))
         count = 0
         for snap in query.stream():
+            if (snap.to_dict() or {}).get("status") != "active":
+                continue
             snap.reference.update({"status": "unsubscribed"})
             count += 1
         return count

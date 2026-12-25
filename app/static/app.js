@@ -65,6 +65,13 @@
       document.getElementById("pillSource").textContent = data.source_configured
         ? `Watching ${currentSourceLabel}`
         : `Watching ${currentSourceLabel}`;
+      const scanBtn = document.getElementById("scanNowBtn");
+      if (scanBtn) {
+        scanBtn.classList.toggle("hidden", !data.source_configured);
+      }
+      if (typeof updateChannelHelper === "function") {
+        updateChannelHelper();
+      }
       const days = Math.round(data.scan_interval_hours / 24);
       document.getElementById("pillCadence").textContent =
         days === 1 ? "Checks daily" : `Checks every ${days} days`;
@@ -78,7 +85,7 @@
           `Last scan: ${formatDate(s.finished_at || s.started_at)} (${s.status}) · ` +
           `${s.images_processed} images, ${s.entries_extracted} entries extracted`;
       } else {
-        lastScanEl.textContent = "No scans completed yet. Check back after the next scheduled scan.";
+        lastScanEl.textContent = "No scans synced yet. Check back after the next scheduled update.";
       }
     } catch {
       document.getElementById("pillIndexed").textContent = "Status unavailable";
@@ -273,6 +280,19 @@
   const emailInput = document.getElementById("subEmail");
   const channelHelper = document.getElementById("channelHelper");
 
+  function updateChannelHelper() {
+    const isEmail = notifyChannel === "email";
+    if (isEmail) {
+      channelHelper.innerHTML = "We'll send an alert to your email address when your name matches.";
+    } else if (currentBotHandle) {
+      channelHelper.innerHTML =
+        `Free instant alerts via <strong>@${esc(currentBotHandle)}</strong>. After saving, click the button and tap Start — no email needed.`;
+    } else {
+      channelHelper.innerHTML =
+        "Your alert will be saved, but direct-message bot delivery isn't connected on this server yet. Switch to Email or wait for the site owner to connect an alert bot.";
+    }
+  }
+
   function setChannelMode(nextChannel) {
     notifyChannel = nextChannel;
     const isEmail = nextChannel === "email";
@@ -282,9 +302,7 @@
     modeEmailBtn.setAttribute("aria-checked", String(isEmail));
     emailWrap.classList.toggle("hidden", !isEmail);
     emailInput.required = isEmail;
-    channelHelper.innerHTML = isEmail
-      ? "We'll send an alert to your email address when your name matches."
-      : "No email needed — after saving, connect once with a single <code>/link</code> code to receive free direct-message alerts.";
+    updateChannelHelper();
   }
 
   modeBotBtn.addEventListener("click", () => setChannelMode("bot_dm"));
@@ -350,22 +368,34 @@
       let pairingHtml = "";
       if (data.notify_channel === "bot_dm" && data.bot_link_token) {
         const linkCmd = `/link ${data.bot_link_token}`;
-        const botTarget = currentBotHandle ? ` to <strong>@${esc(currentBotHandle)}</strong>` : " to your alert bot";
-        const deepLinkBtn = data.bot_deep_link
-          ? `<a class="btn btn-primary btn-sm" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">Open Bot &amp; Connect</a>`
-          : "";
-        pairingHtml = `
-          <div class="link-box">
-            <div>
-              <div style="font-size:12px;color:#475569;">Send this once${botTarget} to start receiving free DMs:</div>
-              <span class="link-code mono">${esc(linkCmd)}</span>
+        if (data.bot_deep_link && currentBotHandle) {
+          pairingHtml = `
+            <div class="link-box">
+              <div>
+                <div style="font-size:13px;font-weight:600;color:#0f172a;margin-bottom:6px;">
+                  Final step: Activate free direct-message alerts
+                </div>
+                <div class="link-actions" style="margin-bottom:8px;">
+                  <a class="btn btn-primary btn-sm" href="${esc(data.bot_deep_link)}" target="_blank" rel="noopener">Open @${esc(currentBotHandle)} &amp; Tap Start ↗</a>
+                </div>
+                <div style="font-size:12px;color:#475569;">
+                  Didn't open automatically? Send <span class="mono">${esc(linkCmd)}</span> to <strong>@${esc(currentBotHandle)}</strong>
+                </div>
+              </div>
+              <div class="link-actions">
+                <button type="button" class="btn btn-outline btn-sm" id="copyLinkCmdBtn">Copy code</button>
+              </div>
             </div>
-            <div class="link-actions">
-              <button type="button" class="btn btn-outline btn-sm" id="copyLinkCmdBtn">Copy code</button>
-              ${deepLinkBtn}
+          `;
+        } else {
+          pairingHtml = `
+            <div class="link-box">
+              <div style="font-size:12.5px;color:#334155;line-height:1.45;">
+                Your alert is saved! Direct-message delivery isn't connected to an alert bot on this server yet — once connected, you'll get a one-click button here to activate DMs (reference code: <span class="mono">${esc(data.bot_link_token)}</span>).
+              </div>
             </div>
-          </div>
-        `;
+          `;
+        }
       }
 
       if (data.immediate_matches && data.immediate_matches.length > 0) {
@@ -383,7 +413,9 @@
         `;
       } else {
         const deliveryNote = data.notify_channel === "bot_dm"
-          ? "Connect the bot below to receive instant direct messages."
+          ? (currentBotHandle
+              ? "Connect the bot below to receive instant direct messages."
+              : "Your alert is saved and ready once bot alerts are connected.")
           : `We'll email <strong>${esc(data.email)}</strong> when it appears.`;
         box.className = "callout callout-ok";
         box.innerHTML = `
