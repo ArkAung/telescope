@@ -1,0 +1,40 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection posts (ID: numeric post ID string) -> postId: number, sourceName: string, sourceUrl: string, postedAt: string, caption: string, contextCaption: string, photoCount: number, docCount: number, status: string, entryCount: number, docTypes: list, listDates: list, scrapedAt: string (all server-managed)
+// - Collection entries (ID: {postId}_{imageIndex}_{idx}) -> postId: number, imageIndex: number, rowNumber: number, rawName: string, normalizedName: string, rawIdentifier: string, maskedIdentifier: string, fromCategory: string, toCategory: string, listDate: string, listType: string, sourceName: string, sourceUrl: string, imageUrl: string, postedAt: string, confidence: number, createdAt: string (all server-managed)
+// - Collection subscriptions (ID: opaque random token) -> name: string, normalizedName: string, maskedIdentifier: string, notifyChannel: string, email: string, botChatId: string, botLinkToken: string, notifyOnce: bool, status: string, unsubscribeToken: string, createdAt: string, matchedAt: string (all server-managed; contains private contact info)
+// - Collection notifications (ID: {subscriptionId}_{postId}_{entryId}) -> subscriptionId: string, entryId: string, postId: number, status: string, errorMessage: string, sentAt: string (all server-managed)
+// - Collection scan_runs (ID: timestamp_hex) -> runId: string, startedAt: string, finishedAt: string, status: string, postsChecked: number, imagesProcessed: number, entriesExtracted: number, matchesFound: number, errorMessage: string (all server-managed)
+//
+// Access Matrix:
+// - All reads and writes go strictly through the server-side FastAPI backend (google-cloud-firestore with runtime ADC, which bypasses client Security Rules).
+// - Direct client SDK access (get, list, create, update, delete) is denied on every collection and all unmatched paths.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /posts/{postId} {
+      allow read, write: if false;
+    }
+
+    match /entries/{entryId} {
+      allow read, write: if false;
+    }
+
+    match /subscriptions/{subId} {
+      allow read, write: if false;
+    }
+
+    match /notifications/{notifId} {
+      allow read, write: if false;
+    }
+
+    match /scan_runs/{runId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -23,14 +24,25 @@ class Settings(BaseSettings):
     initial_scrape_pages: int = 2
 
     # Storage
+    storage_backend: Literal["auto", "sqlite", "firestore"] = "auto"
     data_dir: str = "./data"
+    firestore_project_id: str | None = None
+    firestore_database_id: str = "telescope-db"
 
     # OCR configuration
     ocr_provider: Literal["rapidocr", "gemini"] = "rapidocr"
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
 
-    # Email configuration
+    # Bot DM notification adapter (generic webhook/REST interface)
+    bot_api_base_url: str = ""
+    bot_token: str | None = None
+    bot_handle: str = ""
+    bot_deep_link_base: str = ""
+    bot_webhook_secret: str | None = None
+    bot_webhook_header: str = "X-Bot-Webhook-Secret"
+
+    # Email configuration (optional fallback alongside Bot DM)
     email_provider: Literal["console", "resend", "smtp"] = "console"
     email_from: str = "Telescope Alerts <alerts@example.com>"
     resend_api_key: str | None = None
@@ -49,6 +61,14 @@ class Settings(BaseSettings):
         data_path = Path(self.data_dir)
         data_path.mkdir(parents=True, exist_ok=True)
         return data_path / "telescope.db"
+
+    @property
+    def effective_storage_backend(self) -> str:
+        if self.storage_backend == "firestore":
+            return "firestore"
+        if self.storage_backend == "sqlite":
+            return "sqlite"
+        return "firestore" if os.environ.get("K_SERVICE") else "sqlite"
 
     @property
     def effective_ocr_provider(self) -> str:

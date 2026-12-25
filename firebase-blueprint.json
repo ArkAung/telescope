@@ -1,0 +1,121 @@
+{
+  "entities": {
+    "Post": {
+      "title": "Post",
+      "description": "Metadata and summary stats for a scraped public feed post.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "number", "description": "Numeric post ID from the feed." },
+        "sourceName": { "type": "string", "description": "Feed short identifier.", "maxLength": 120 },
+        "sourceUrl": { "type": "string", "description": "Permalink to the original post.", "maxLength": 2048 },
+        "postedAt": { "type": "string", "description": "ISO timestamp of publication.", "maxLength": 64 },
+        "caption": { "type": "string", "description": "Original caption text.", "maxLength": 5000 },
+        "contextCaption": { "type": "string", "description": "Linked group caption text.", "maxLength": 5000 },
+        "photoCount": { "type": "number", "description": "Number of image attachments." },
+        "docCount": { "type": "number", "description": "Number of non-photo document attachments." },
+        "status": { "type": "string", "description": "Processing status.", "maxLength": 40 },
+        "entryCount": { "type": "number", "description": "Total extracted entries across images." },
+        "docTypes": { "type": "array", "description": "Detected document types.", "maxItems": 10 },
+        "listDates": { "type": "array", "description": "Detected list dates.", "maxItems": 20 },
+        "scrapedAt": { "type": "string", "description": "ISO timestamp when indexed.", "maxLength": 64 }
+      },
+      "required": ["postId", "sourceName", "status", "scrapedAt"]
+    },
+    "Entry": {
+      "title": "Entry",
+      "description": "Single OCR-extracted row from a published list image.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "number", "description": "Parent post ID." },
+        "imageIndex": { "type": "number", "description": "Image attachment index." },
+        "rowNumber": { "type": "number", "description": "Optional row number on the page." },
+        "rawName": { "type": "string", "description": "Extracted display name.", "maxLength": 120 },
+        "normalizedName": { "type": "string", "description": "Uppercase normalized name.", "maxLength": 120 },
+        "rawIdentifier": { "type": "string", "description": "Raw OCR identifier token.", "maxLength": 40 },
+        "maskedIdentifier": { "type": "string", "description": "Masked XXXX**XX identifier.", "maxLength": 20 },
+        "fromCategory": { "type": "string", "description": "Optional source category code.", "maxLength": 10 },
+        "toCategory": { "type": "string", "description": "Optional target category code.", "maxLength": 10 },
+        "listDate": { "type": "string", "description": "Extracted DD-MM-YYYY date.", "maxLength": 20 },
+        "listType": { "type": "string", "description": "Detected table/list type.", "maxLength": 40 },
+        "sourceUrl": { "type": "string", "description": "Original post permalink.", "maxLength": 2048 },
+        "imageUrl": { "type": "string", "description": "Original image URL.", "maxLength": 2048 },
+        "confidence": { "type": "number", "description": "OCR confidence score." },
+        "createdAt": { "type": "string", "description": "ISO timestamp when stored.", "maxLength": 64 }
+      },
+      "required": ["postId", "imageIndex", "rawName", "normalizedName", "listType", "createdAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "User alert subscription supporting Bot DM or optional email delivery.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Display name to watch for.", "maxLength": 120 },
+        "normalizedName": { "type": "string", "description": "Uppercase normalized name.", "maxLength": 120 },
+        "maskedIdentifier": { "type": "string", "description": "Optional masked XXXX**XX ID.", "maxLength": 20 },
+        "notifyChannel": { "type": "string", "description": "bot_dm or email.", "maxLength": 20 },
+        "email": { "type": "string", "description": "Optional email address.", "maxLength": 320 },
+        "botChatId": { "type": "string", "description": "Linked Bot DM chat identifier.", "maxLength": 64 },
+        "botLinkToken": { "type": "string", "description": "One-time pairing code.", "maxLength": 32 },
+        "notifyOnce": { "type": "boolean", "description": "Stop alert after first match." },
+        "status": { "type": "string", "description": "active, matched, or unsubscribed.", "maxLength": 24 },
+        "unsubscribeToken": { "type": "string", "description": "Secret unsubscribe token.", "maxLength": 128 },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp.", "maxLength": 64 },
+        "matchedAt": { "type": "string", "description": "ISO match timestamp.", "maxLength": 64 }
+      },
+      "required": ["name", "normalizedName", "notifyChannel", "status", "unsubscribeToken", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Idempotency ledger for delivered match alerts.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "description": "Subscription document ID.", "maxLength": 64 },
+        "entryId": { "type": "string", "description": "Matched entry document ID.", "maxLength": 64 },
+        "postId": { "type": "number", "description": "Matched post ID." },
+        "status": { "type": "string", "description": "sent, logged_only, pending_link, or failed.", "maxLength": 24 },
+        "errorMessage": { "type": "string", "description": "Optional error text.", "maxLength": 1000 },
+        "sentAt": { "type": "string", "description": "ISO timestamp when recorded.", "maxLength": 64 }
+      },
+      "required": ["subscriptionId", "entryId", "postId", "status", "sentAt"]
+    },
+    "ScanRun": {
+      "title": "ScanRun",
+      "description": "Telemetry record for each scan or ingest run.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string", "description": "Unique run ID.", "maxLength": 64 },
+        "startedAt": { "type": "string", "description": "ISO start timestamp.", "maxLength": 64 },
+        "finishedAt": { "type": "string", "description": "ISO completion timestamp.", "maxLength": 64 },
+        "status": { "type": "string", "description": "running, completed, or failed.", "maxLength": 32 },
+        "postsChecked": { "type": "number", "description": "Posts inspected." },
+        "imagesProcessed": { "type": "number", "description": "Images processed." },
+        "entriesExtracted": { "type": "number", "description": "Entries stored." },
+        "matchesFound": { "type": "number", "description": "Matches discovered." },
+        "errorMessage": { "type": "string", "description": "Optional error summary.", "maxLength": 2000 }
+      },
+      "required": ["runId", "startedAt", "status"]
+    }
+  },
+  "firestore": {
+    "/posts/{postId}": {
+      "schema": "Post",
+      "description": "Server-managed feed post metadata and summary stats."
+    },
+    "/entries/{entryId}": {
+      "schema": "Entry",
+      "description": "Server-managed OCR-extracted rows."
+    },
+    "/subscriptions/{subId}": {
+      "schema": "Subscription",
+      "description": "Server-managed alert subscriptions (contains email/chat IDs)."
+    },
+    "/notifications/{notifId}": {
+      "schema": "Notification",
+      "description": "Server-managed notification delivery ledger."
+    },
+    "/scan_runs/{runId}": {
+      "schema": "ScanRun",
+      "description": "Server-managed scan/ingest run logs."
+    }
+  }
+}

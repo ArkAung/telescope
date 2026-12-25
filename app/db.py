@@ -6,14 +6,10 @@ import secrets
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-
-def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
-
+from app.utils import generate_bot_link_token, utc_now_iso
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -70,7 +66,10 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     name TEXT NOT NULL,
     normalized_name TEXT NOT NULL,
     masked_identifier TEXT,
-    email TEXT NOT NULL,
+    notify_channel TEXT NOT NULL DEFAULT 'bot_dm',
+    email TEXT DEFAULT '',
+    bot_chat_id TEXT,
+    bot_link_token TEXT UNIQUE,
     notify_once INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active',
     unsubscribe_token TEXT NOT NULL UNIQUE,
@@ -79,6 +78,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_bot_chat_id ON subscriptions(bot_chat_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,6 +131,14 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight forward-only migration for existing local SQLite databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+            if "notify_channel" not in cols:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN notify_channel TEXT NOT NULL DEFAULT 'email'")
+            if "bot_chat_id" not in cols:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_chat_id TEXT")
+            if "bot_link_token" not in cols:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_link_token TEXT")
 
     # ── Posts & Images ──────────────────────────────────────────────────────
 
@@ -254,7 +262,7 @@ class Database:
                     ),
                 )
                 row = dict(e)
-                row["id"] = cur.lastrowid
+                row["id"] = str(cur.lastrowid)
                 row["post_id"] = post_id
                 row["image_index"] = image_index
                 row["image_url"] = image_url
@@ -356,39 +364,79 @@ class Database:
         name: str,
         normalized_name: str,
         masked_identifier: str | None,
-        email: str,
+        email: str = "",
+        notify_channel: str = "bot_dm",
+        bot_chat_id: str | None = None,
         notify_once: bool = True,
     ) -> dict[str, Any]:
-        token = secrets.token_urlsafe(24)
+        unsub_token = secrets.token_urlsafe(24)
+        link_token = generate_bot_link_token()
         now = utc_now_iso()
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO subscriptions (
-                    name, normalized_name, masked_identifier, email,
-                    notify_once, status, unsubscribe_token, created_at
+                    name, normalized_name, masked_identifier, notify_channel, email,
+                    bot_chat_id, bot_link_token, notify_once, status, unsubscribe_token, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                 """,
                 (
                     name.strip(),
                     normalized_name,
                     masked_identifier,
-                    email.strip().lower(),
+                    notify_channel,
+                    (email or "").strip().lower(),
+                    str(bot_chat_id) if bot_chat_id is not None else None,
+                    link_token,
                     1 if notify_once else 0,
-                    token,
+                    unsub_token,
                     now,
                 ),
             )
             row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
 
+    def link_bot_chat(self, link_token: str, chat_id: str) -> dict[str, Any] | None:
+        code = (link_token or "").strip().upper()
+        if not code:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE UPPER(bot_link_token) = ? AND status != 'unsubscribed'",
+                (code,),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE subscriptions SET bot_chat_id = ?, notify_channel = 'bot_dm' WHERE id = ?",
+                (str(chat_id), row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (row["id"],)).fetchone()
+            return dict(updated)
+
+    def list_subscriptions_by_chat_id(self, chat_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM subscriptions WHERE bot_chat_id = ? AND status = 'active' ORDER BY id ASC",
+                (str(chat_id),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def unsubscribe_by_chat_id(self, chat_id: str) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE subscriptions SET status = 'unsubscribed' WHERE bot_chat_id = ? AND status = 'active'",
+                (str(chat_id),),
+            )
+            return int(cur.rowcount)
+
     def list_active_subscriptions(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM subscriptions WHERE status = 'active' ORDER BY id ASC").fetchall()
             return [dict(r) for r in rows]
 
-    def mark_subscription_matched(self, subscription_id: int) -> None:
+    def mark_subscription_matched(self, subscription_id: int | str) -> None:
         with self.connect() as conn:
             conn.execute(
                 "UPDATE subscriptions SET status = 'matched', matched_at = ? WHERE id = ?",
@@ -407,7 +455,7 @@ class Database:
             updated = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (row["id"],)).fetchone()
             return dict(updated)
 
-    def has_notification(self, subscription_id: int, post_id: int, entry_id: int) -> bool:
+    def has_notification(self, subscription_id: int | str, post_id: int, entry_id: int | str) -> bool:
         with self.connect() as conn:
             row = conn.execute(
                 """
@@ -420,8 +468,8 @@ class Database:
 
     def record_notification(
         self,
-        subscription_id: int,
-        entry_id: int,
+        subscription_id: int | str,
+        entry_id: int | str,
         post_id: int,
         status: str,
         error_message: str | None = None,
@@ -449,7 +497,7 @@ class Database:
 
     def finish_scan_run(
         self,
-        run_id: int,
+        run_id: int | str,
         status: str,
         posts_checked: int,
         images_processed: int,
