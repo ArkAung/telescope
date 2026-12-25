@@ -63,8 +63,8 @@
       backToSearchBtn: "Back to Search",
       unsubscribeLink: "Stop this alert",
       immediateMatchSub: "Your one-time alert matched immediately — tap above to verify the original post.",
-      freshnessText: (dateStr, count) => `Last checked: ${dateStr} · ${count.toLocaleString()} names indexed`,
-      freshnessEmpty: (count) => `Ready · ${count.toLocaleString()} names indexed`,
+      freshnessText: (dateStr, count) => `Last checked: ${dateStr} · ${count.toLocaleString("en-US")} names indexed`,
+      freshnessEmpty: (count) => `Ready · ${count.toLocaleString("en-US")} names indexed`,
       freshnessLoading: "Loading latest update…",
       freshnessUnavailable: "Status unavailable",
       footer: "Independent helper tool. Always verify details directly on the original published post.",
@@ -134,8 +134,8 @@
       backToSearchBtn: "ပင်မစာမျက်နှာသို့ ပြန်သွားမည်",
       unsubscribeLink: "ဒီသတိပေးချက်ကို ရပ်ရန်",
       immediateMatchSub: "စာရင်းထဲမှာ တွေ့ရှိပြီးသား ဖြစ်ပါတယ်။ အပေါ်ကခလုတ်ကိုနှိပ်ပြီး မူရင်းပို့စ်ကို စစ်ဆေးနိုင်ပါတယ်။",
-      freshnessText: (dateStr, count) => `နောက်ဆုံး စစ်ဆေးချိန်: ${dateStr} · အမည် ${count.toLocaleString()} ခု`,
-      freshnessEmpty: (count) => `အသင့်ဖြစ်ပါပြီ · အမည် ${count.toLocaleString()} ခု`,
+      freshnessText: (dateStr, count) => `နောက်ဆုံး စစ်ဆေးချိန်: ${dateStr} · အမည် ${count.toLocaleString("en-US")} ခု`,
+      freshnessEmpty: (count) => `အသင့်ဖြစ်ပါပြီ · အမည် ${count.toLocaleString("en-US")} ခု`,
       freshnessLoading: "အချက်အလက်များ ဖတ်နေပါသည်…",
       freshnessUnavailable: "အခြေအနေ ကြည့်မရသေးပါ",
       footer: "အကူအညီပေးတဲ့ ကိရိယာတစ်ခုသာ ဖြစ်ပါတယ်။ မူရင်းပို့စ်မှာ အမြဲ ပြန်တိုက်ဆိုင်စစ်ဆေးပေးပါ။",
@@ -194,7 +194,7 @@
     if (!iso) return "—";
     try {
       return new Date(iso).toLocaleString(
-        locale === "my" ? "my-MM" : undefined,
+        "en-US",
         short ? { dateStyle: "medium" } : { dateStyle: "medium", timeStyle: "short" }
       );
     } catch {
