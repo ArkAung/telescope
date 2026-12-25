@@ -42,7 +42,9 @@ def test_health_and_homepage(tmp_path: Path) -> None:
     assert "Telescope" in home.text
     assert "modeNameOnly" in home.text
     assert "modePartialId" in home.text
-    assert "modeChannelBot" in home.text
+    assert "steps-guide" in home.text
+    assert "modeChannelEmail" not in home.text
+    assert "subEmail" not in home.text
 
     health = client.get("/api/health")
     assert health.status_code == 200

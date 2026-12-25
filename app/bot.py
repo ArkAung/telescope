@@ -215,7 +215,17 @@ async def _handle_link(settings: Settings, db: Any, chat_id: str, code: str) -> 
     id_note = f" (ID: {linked['masked_identifier']})" if linked.get("masked_identifier") else " (name-only)"
     if matches:
         return f"Connected to {linked['name']}{id_note} — already found a match!\n\n{matches[0].get('dm_text', '')}"
-    return (
-        f"Connected! You'll receive a direct message here when {linked['name']}{id_note} "
-        f"appears on {settings.source_label}."
-    )
+    return "\n".join([
+        "Alert activated!",
+        "",
+        f"Watching: {settings.source_label}",
+        f"Name: {linked['name']}{id_note}",
+        "",
+        "You're all set — I'll message you right here as soon as your name appears on a new list.",
+        "",
+        "Commands:",
+        "/list — View your active alerts",
+        "/search NAME — Search indexed lists right now",
+        "/watch NAME — Watch another name",
+        "/stop — Pause your alerts",
+    ])

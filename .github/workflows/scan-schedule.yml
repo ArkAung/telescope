@@ -30,6 +30,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Register bot webhook and commands
+        env:
+          TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
+          BOT_API_BASE_URL: ${{ secrets.BOT_API_BASE_URL }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_WEBHOOK_SECRET: ${{ secrets.BOT_WEBHOOK_SECRET }}
+        run: python scripts/setup_bot_webhook.py
+
       - name: Run OCR scan and ingest into Telescope
         env:
           TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
