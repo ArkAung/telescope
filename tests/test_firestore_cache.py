@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
+pytest.importorskip("google.cloud.firestore")
+
 import app.firestore_db as firestore_db_module
 from app.firestore_db import FirestoreDatabase
 
