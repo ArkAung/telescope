@@ -55,6 +55,7 @@ class SlidingWindowLimiter:
     def __init__(self, max_keys: int = 5000) -> None:
         self._max_keys = max(100, max_keys)
         self._buckets: dict[tuple[str, str], deque[float]] = {}
+        self._windows: dict[tuple[str, str], float] = {}
 
     def check(
         self,
@@ -65,7 +66,8 @@ class SlidingWindowLimiter:
     ) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds)."""
         now = time.monotonic()
-        cutoff = now - float(window_seconds)
+        win = float(window_seconds)
+        cutoff = now - win
         composite = (bucket, key)
 
         dq = self._buckets.get(composite)
@@ -74,24 +76,30 @@ class SlidingWindowLimiter:
                 self._prune(now)
             dq = deque()
             self._buckets[composite] = dq
+        self._windows[composite] = win
 
         while dq and dq[0] <= cutoff:
             dq.popleft()
 
         if len(dq) >= limit:
-            retry_after = max(1, math.ceil((dq[0] + float(window_seconds)) - now))
+            retry_after = max(1, math.ceil((dq[0] + win) - now))
             return False, retry_after
 
         dq.append(now)
         return True, 0
 
     def _prune(self, now: float) -> None:
-        stale_cutoff = now - 600.0
-        stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= stale_cutoff]
+        stale = [
+            k
+            for k, dq in self._buckets.items()
+            if not dq or dq[-1] <= now - max(600.0, self._windows.get(k, 600.0))
+        ]
         for k in stale:
             self._buckets.pop(k, None)
+            self._windows.pop(k, None)
         if len(self._buckets) >= self._max_keys:
             # Drop oldest inserted keys until under cap
             excess = len(self._buckets) - (self._max_keys // 2)
             for k in list(self._buckets.keys())[:excess]:
                 self._buckets.pop(k, None)
+                self._windows.pop(k, None)

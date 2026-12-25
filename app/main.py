@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -194,6 +196,7 @@ _MAX_BODY_BY_PATH = {
     "/api/subscriptions": 16_384,
     "/api/bot/webhook": 65_536,
     "/api/ingest": 10_485_760,
+    "/unsubscribe": 4_096,
 }
 
 
@@ -255,6 +258,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = _CSP_POLICY
         proto = request.headers.get("x-forwarded-proto", "").lower()
         if request.url.scheme == "https" or proto == "https":
@@ -288,7 +292,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         cfg_: Settings = Depends(get_cfg),
     ) -> dict[str, Any]:
         _enforce_rate_limit(app.state.limiter, cfg_, request, "health", limit=120, window_seconds=60)
-        stats = db_.get_stats()
+        stats = await asyncio.to_thread(db_.get_stats)
         response.headers["Cache-Control"] = "public, max-age=60"
         return {
             "status": "ok",
@@ -321,6 +325,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     ) -> dict[str, Any]:
         await _enforce_max_body(request, 16_384)
         _enforce_rate_limit(app.state.limiter, cfg_, request, "subscribe", limit=10, window_seconds=60)
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "subscribe_daily", limit=25, window_seconds=86400)
 
         if payload.notify_channel == "email" and os.environ.get("K_SERVICE") and cfg_.email_provider == "console":
             raise HTTPException(
@@ -347,7 +352,8 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             if "@" not in cleaned_email or "." not in cleaned_email.split("@")[-1]:
                 raise HTTPException(status_code=422, detail="Please enter a valid email address.")
 
-        sub = db_.create_subscription(
+        sub = await asyncio.to_thread(
+            db_.create_subscription,
             name=payload.name.upper().strip(),
             normalized_name=norm_name,
             masked_identifier=masked_id,
@@ -357,7 +363,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         )
 
         # Immediately check existing indexed entries so users learn right away if already listed
-        recent_entries = db_.list_entries(limit=50000)
+        recent_entries = await asyncio.to_thread(db_.list_entries, 50000)
         immediate_matches = await match_and_notify_for_entries(
             cfg_, db_, recent_entries, subscriptions=[sub]
         )
@@ -373,12 +379,13 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             "bot_link_token": link_token,
             "bot_deep_link": _build_bot_deep_link(cfg_, link_token),
             "notify_once": bool(sub["notify_once"]),
-            "status": "matched" if (immediate_matches and sub["notify_once"]) else "active",
+            "status": "matched" if (immediate_matches and sub["notify_once"]) else sub["status"],
             "immediate_matches": immediate_matches,
             "unsubscribe_url": f"/unsubscribe?token={sub['unsubscribe_token']}",
         }
 
     @app.get("/api/unsubscribe")
+    @app.post("/api/unsubscribe")
     async def api_unsubscribe(
         request: Request,
         response: Response,
@@ -388,7 +395,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     ) -> dict[str, Any]:
         _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
         response.headers["Cache-Control"] = "no-store"
-        updated = db_.unsubscribe_by_token(token)
+        updated = await asyncio.to_thread(db_.unsubscribe_by_token, token)
         if not updated:
             raise HTTPException(status_code=404, detail="Subscription token not found.")
         return {
@@ -406,7 +413,57 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     ) -> HTMLResponse:
         _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
         safe_app_name = html.escape(cfg_.app_name)
-        updated = db_.unsubscribe_by_token(token)
+        sub = await asyncio.to_thread(db_.get_subscription_by_unsubscribe_token, token)
+        if not sub:
+            body = (
+                "<h1>Link not found</h1>"
+                "<p>This unsubscribe link is invalid or has already been removed.</p>"
+            )
+            return HTMLResponse(
+                content=_simple_page(f"Unsubscribe — {cfg_.app_name}", body),
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        safe_name = html.escape(sub["name"])
+        if sub.get("status") == "unsubscribed":
+            body = (
+                "<h1>Already unsubscribed</h1>"
+                f"<p>Alerts for <strong>{safe_name}</strong> are already stopped.</p>"
+                f'<p><a href="/">Back to {safe_app_name}</a></p>'
+            )
+            return HTMLResponse(
+                content=_simple_page(f"Unsubscribed — {cfg_.app_name}", body),
+                headers={"Cache-Control": "no-store"},
+            )
+        # Require explicit POST confirmation so link-preview bots never cancel alerts on GET.
+        body = (
+            "<h1>Stop this alert?</h1>"
+            f"<p>Confirm to stop alerts for <strong>{safe_name}</strong>.</p>"
+            '<form method="post" action="/unsubscribe">'
+            f'<input type="hidden" name="token" value="{html.escape(token)}" />'
+            '<button type="submit" class="btn btn-amber">Confirm Stop Alert</button>'
+            "</form>"
+            f'<p><a href="/">Cancel and go back to {safe_app_name}</a></p>'
+        )
+        return HTMLResponse(
+            content=_simple_page(f"Confirm Unsubscribe — {cfg_.app_name}", body),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/unsubscribe", response_class=HTMLResponse, include_in_schema=False)
+    async def unsubscribe_confirm(
+        request: Request,
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> HTMLResponse:
+        _enforce_rate_limit(app.state.limiter, cfg_, request, "unsubscribe", limit=20, window_seconds=60)
+        raw_body = (await request.body()).decode("utf-8", errors="ignore")
+        parsed = parse_qs(raw_body, keep_blank_values=False)
+        token = (parsed.get("token") or [""])[0].strip()
+        if len(token) < 8:
+            raise HTTPException(status_code=400, detail="Invalid unsubscribe token.")
+        safe_app_name = html.escape(cfg_.app_name)
+        updated = await asyncio.to_thread(db_.unsubscribe_by_token, token)
         if not updated:
             body = (
                 "<h1>Link not found</h1>"
@@ -449,7 +506,12 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         if len(cleaned_q) < 2 and not masked:
             return {"results": [], "masked_identifier_query": None, "count": 0}
 
-        raw_results = db_.search_entries(query=cleaned_q, masked_identifier=masked, limit=limit)
+        raw_results = await asyncio.to_thread(
+            db_.search_entries,
+            query=cleaned_q,
+            masked_identifier=masked,
+            limit=limit,
+        )
         results = [_sanitize_public_entry(r) for r in raw_results]
         return {
             "results": results,
@@ -469,7 +531,8 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
         _enforce_rate_limit(app.state.limiter, cfg_, request, "posts", limit=30, window_seconds=60)
         _require_admin(cfg_, x_admin_key)
         response.headers["Cache-Control"] = "no-store"
-        return {"posts": db_.list_recent_posts(limit=limit)}
+        recent = await asyncio.to_thread(db_.list_recent_posts, limit=limit)
+        return {"posts": recent}
 
     @app.post("/api/bot/webhook")
     async def bot_webhook(
@@ -559,7 +622,7 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
     ) -> dict[str, Any]:
         _require_admin(cfg_, x_admin_key)
         response.headers["Cache-Control"] = "no-store"
-        return db_.get_ingest_state()
+        return await asyncio.to_thread(db_.get_ingest_state)
 
     @app.post("/api/ingest")
     async def ingest(

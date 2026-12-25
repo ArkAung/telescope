@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import threading
 import time
 import zlib
 from typing import Any
@@ -24,7 +25,7 @@ from google.api_core.retry import Retry, if_exception_type
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from app.utils import generate_bot_link_token, utc_now_iso
+from app.utils import generate_bot_link_token, redact_id, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -143,20 +144,33 @@ class FirestoreDatabase:
         self._posts_cache_ts: float = 0.0
         self._entries_cache: list[dict[str, Any]] | None = None
         self._entries_cache_ts: float = 0.0
+        self._search_tuples: list[tuple[str, str, str, dict[str, Any]]] | None = None
         self._cache_ttl_sec: float = 21600.0  # 6 hours
 
         self._stats_cache: dict[str, Any] | None = None
         self._stats_cache_ts: float = 0.0
         self._stats_ttl_sec: float = 900.0  # 15 minutes
 
+        self._entries_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._bot_sessions_cache: dict[str, dict[str, Any] | None] = {}
         self._active_run_starts: dict[str, str] = {}
+
+    def _set_entries_cache(self, entries: list[dict[str, Any]], ts: float | None = None) -> None:
+        tuples: list[tuple[str, str, str, dict[str, Any]]] = []
+        for e in entries:
+            norm = " ".join((e.get("normalized_name") or "").upper().split())
+            tuples.append((norm, norm.replace(" ", ""), (e.get("masked_identifier") or "").upper(), e))
+        self._entries_cache = entries
+        self._search_tuples = tuples
+        self._entries_cache_ts = ts if ts is not None else time.monotonic()
 
     def _invalidate_cache(self) -> None:
         self._posts_cache = None
         self._posts_cache_ts = 0.0
         self._entries_cache = None
         self._entries_cache_ts = 0.0
+        self._search_tuples = None
         self._stats_cache = None
         self._stats_cache_ts = 0.0
 
@@ -171,11 +185,11 @@ class FirestoreDatabase:
 
     @staticmethod
     def _compact_entry(e: dict[str, Any], list_date: str | None, doc_type: str) -> dict[str, Any]:
+        # Data minimization: never persist raw unmasked identifiers in Firestore.
         return {
             "rowNumber": e.get("row_number"),
             "rawName": e["raw_name"],
             "normalizedName": e["normalized_name"],
-            "rawIdentifier": e.get("raw_identifier"),
             "maskedIdentifier": e.get("masked_identifier"),
             "fromCategory": e.get("from_category"),
             "toCategory": e.get("to_category"),
@@ -214,7 +228,6 @@ class FirestoreDatabase:
                     "row_number": item.get("rowNumber"),
                     "raw_name": item.get("rawName", ""),
                     "normalized_name": item.get("normalizedName", ""),
-                    "raw_identifier": item.get("rawIdentifier"),
                     "masked_identifier": item.get("maskedIdentifier"),
                     "from_category": item.get("fromCategory"),
                     "to_category": item.get("toCategory"),
@@ -234,8 +247,7 @@ class FirestoreDatabase:
         for pid, data in posts_map.items():
             all_entries.extend(self._flatten_post_entries(str(pid), data))
         _sort_entries(all_entries)
-        self._entries_cache = all_entries
-        self._entries_cache_ts = time.monotonic()
+        self._set_entries_cache(all_entries)
         return all_entries
 
     def _ensure_posts_loaded(self) -> dict[int, dict[str, Any]]:
@@ -243,6 +255,14 @@ class FirestoreDatabase:
         if self._posts_cache is not None and (now - self._posts_cache_ts) < self._cache_ttl_sec:
             return self._posts_cache
 
+        with self._entries_lock:
+            now = time.monotonic()
+            if self._posts_cache is not None and (now - self._posts_cache_ts) < self._cache_ttl_sec:
+                return self._posts_cache
+            return self._ensure_posts_loaded_unlocked(now)
+
+    def _ensure_posts_loaded_unlocked(self, now: float | None = None) -> dict[int, dict[str, Any]]:
+        ts = now if now is not None else time.monotonic()
         posts_map: dict[int, dict[str, Any]] = {}
         try:
             for snap in self.posts.stream(retry=_FAST_RETRY, timeout=15.0):
@@ -256,7 +276,7 @@ class FirestoreDatabase:
             raise
 
         self._posts_cache = posts_map
-        self._posts_cache_ts = now
+        self._posts_cache_ts = ts
         self._rebuild_entries_cache(posts_map)
         return posts_map
 
@@ -351,28 +371,40 @@ class FirestoreDatabase:
 
     def _load_all_entries(self) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if self._entries_cache is not None and (now - self._entries_cache_ts) < self._cache_ttl_sec:
+        if (
+            self._entries_cache is not None
+            and self._search_tuples is not None
+            and (now - self._entries_cache_ts) < self._cache_ttl_sec
+        ):
             return self._entries_cache
 
-        try:
-            indexed = self._read_search_index()
-            if indexed is not None:
-                self._entries_cache = indexed
-                self._entries_cache_ts = now
-                return indexed
-        except Exception as exc:
-            if is_quota_error(exc):
-                if self._entries_cache is not None:
-                    logger.warning("Firestore quota exceeded; serving stale entries cache")
-                    return self._entries_cache
-                raise
-            logger.warning("Failed reading meta/search_index; falling back to posts stream: %s", exc)
+        with self._entries_lock:
+            now = time.monotonic()
+            if (
+                self._entries_cache is not None
+                and self._search_tuples is not None
+                and (now - self._entries_cache_ts) < self._cache_ttl_sec
+            ):
+                return self._entries_cache
 
-        self._ensure_posts_loaded()
-        entries = self._entries_cache or []
-        self._sync_meta_from_posts_cache()
-        self._write_search_index(entries)
-        return entries
+            try:
+                indexed = self._read_search_index()
+                if indexed is not None:
+                    self._set_entries_cache(indexed, ts=now)
+                    return indexed
+            except Exception as exc:
+                if is_quota_error(exc):
+                    if self._entries_cache is not None:
+                        logger.warning("Firestore quota exceeded; serving stale entries cache")
+                        return self._entries_cache
+                    raise
+                logger.warning("Failed reading meta/search_index; falling back to posts stream: %s", exc)
+
+            self._ensure_posts_loaded_unlocked(now)
+            entries = self._entries_cache or []
+            self._sync_meta_from_posts_cache()
+            self._write_search_index(entries)
+            return entries
 
     def get_processed_post_ids(self) -> set[int]:
         return set(self.get_ingest_state()["processed_post_ids"])
@@ -544,8 +576,7 @@ class FirestoreDatabase:
             merged = [e for e in base_entries if int(e["post_id"]) != post_id]
             merged.extend(new_entries)
             _sort_entries(merged)
-            self._entries_cache = merged
-            self._entries_cache_ts = time.monotonic()
+            self._set_entries_cache(merged)
             self._write_search_index(merged)
         except Exception as exc:
             logger.warning("Could not incrementally update meta/search_index: %s", exc)
@@ -727,26 +758,25 @@ class FirestoreDatabase:
         masked_identifier: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        candidates = self._load_all_entries()
+        self._load_all_entries()
+        tuples = self._search_tuples or []
         target_id = masked_identifier.upper().strip() if masked_identifier else None
         q_norm = " ".join((query or "").upper().split())
         q_compact = q_norm.replace(" ", "")
         q_tokens = [tok for tok in q_norm.split(" ") if tok]
 
         results: list[dict[str, Any]] = []
-        for c in candidates:
-            if target_id and (c.get("masked_identifier") or "").upper() != target_id:
+        for name_norm, name_compact, masked_upper, entry in tuples:
+            if target_id and masked_upper != target_id:
                 continue
-            if q_norm:
-                name_norm = " ".join((c.get("normalized_name") or "").upper().split())
-                name_compact = name_norm.replace(" ", "")
-                if (
-                    q_norm not in name_norm
-                    and q_compact not in name_compact
-                    and not (len(q_tokens) >= 2 and all(tok in name_compact for tok in q_tokens))
-                ):
-                    continue
-            results.append(c)
+            if (
+                q_norm
+                and q_norm not in name_norm
+                and q_compact not in name_compact
+                and not (len(q_tokens) >= 2 and all(tok in name_compact for tok in q_tokens))
+            ):
+                continue
+            results.append(entry)
             if len(results) >= limit:
                 break
         return results
@@ -782,6 +812,7 @@ class FirestoreDatabase:
         unsub_token = secrets.token_urlsafe(24)
         link_token = generate_bot_link_token()
         now = utc_now_iso()
+        initial_status = "pending_link" if (notify_channel == "bot_dm" and bot_chat_id is None) else "active"
         data = {
             "name": name.strip(),
             "normalizedName": normalized_name,
@@ -791,13 +822,14 @@ class FirestoreDatabase:
             "botChatId": str(bot_chat_id) if bot_chat_id is not None else None,
             "botLinkToken": link_token,
             "notifyOnce": bool(notify_once),
-            "status": "active",
+            "status": initial_status,
             "unsubscribeToken": unsub_token,
             "createdAt": now,
             "matchedAt": None,
         }
         self.subscriptions.document(sub_id).set(data, retry=_FAST_RETRY, timeout=10.0)
-        self._bump_subscription_counters(active_delta=1)
+        if initial_status == "active":
+            self._bump_subscription_counters(active_delta=1)
         return self._sub_to_dict(sub_id, data)
 
     def link_bot_chat(self, link_token: str, chat_id: str) -> dict[str, Any] | None:
@@ -815,13 +847,14 @@ class FirestoreDatabase:
         data = snap.to_dict() or {}
         if data.get("status") == "unsubscribed":
             return None
-        snap.reference.update(
-            {"botChatId": str(chat_id), "notifyChannel": "bot_dm"},
-            retry=_FAST_RETRY,
-            timeout=10.0,
-        )
-        data["botChatId"] = str(chat_id)
-        data["notifyChannel"] = "bot_dm"
+        was_pending = data.get("status") == "pending_link"
+        updates: dict[str, Any] = {"botChatId": str(chat_id), "notifyChannel": "bot_dm"}
+        if was_pending:
+            updates["status"] = "active"
+        snap.reference.update(updates, retry=_FAST_RETRY, timeout=10.0)
+        data.update(updates)
+        if was_pending:
+            self._bump_subscription_counters(active_delta=1)
         return self._sub_to_dict(snap.id, data)
 
     def list_subscriptions_by_chat_id(self, chat_id: str) -> list[dict[str, Any]]:
@@ -890,7 +923,7 @@ class FirestoreDatabase:
                 timeout=5.0,
             )
         except Exception as exc:
-            logger.warning("Could not persist bot_session for %s: %s", key, exc)
+            logger.warning("Could not persist bot_session for %s: %s", redact_id(key), exc)
 
     def clear_bot_session(self, chat_id: str) -> None:
         key = str(chat_id)
@@ -900,7 +933,7 @@ class FirestoreDatabase:
         try:
             self.bot_sessions.document(key).delete(retry=_FAST_RETRY, timeout=5.0)
         except Exception as exc:
-            logger.warning("Could not clear bot_session for %s: %s", key, exc)
+            logger.warning("Could not clear bot_session for %s: %s", redact_id(key), exc)
 
     def list_active_subscriptions(self) -> list[dict[str, Any]]:
         query = self.subscriptions.where(filter=FieldFilter("status", "==", "active"))
@@ -916,6 +949,17 @@ class FirestoreDatabase:
             timeout=10.0,
         )
         self._bump_subscription_counters(active_delta=-1, matched_delta=1)
+
+    def get_subscription_by_unsubscribe_token(self, token: str) -> dict[str, Any] | None:
+        matches = list(
+            self.subscriptions.where(filter=FieldFilter("unsubscribeToken", "==", token))
+            .limit(1)
+            .stream(retry=_FAST_RETRY, timeout=10.0)
+        )
+        if not matches:
+            return None
+        snap = matches[0]
+        return self._sub_to_dict(snap.id, snap.to_dict() or {})
 
     def unsubscribe_by_token(self, token: str) -> dict[str, Any] | None:
         matches = list(
@@ -1045,6 +1089,13 @@ class FirestoreDatabase:
         if self._stats_cache is not None and (now - self._stats_cache_ts) < self._stats_ttl_sec:
             return dict(self._stats_cache)
 
+        with self._stats_lock:
+            now = time.monotonic()
+            if self._stats_cache is not None and (now - self._stats_cache_ts) < self._stats_ttl_sec:
+                return dict(self._stats_cache)
+            return self._get_stats_unlocked(now)
+
+    def _get_stats_unlocked(self, now: float) -> dict[str, Any]:
         try:
             posts_count: int | None = None
             entries_count: int | None = None

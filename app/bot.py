@@ -182,7 +182,9 @@ async def send_bot_dm(
     base = settings.bot_api_base_url.rstrip("/")
     token = (settings.bot_token or "").strip()
     if not base or not token:
-        logger.info("BOT_DM [logged_only] chat_id=%s\n%s", chat_id, text)
+        from app.utils import redact_id
+
+        logger.info("BOT_DM [logged_only] chat=%s", redact_id(chat_id))
         return BotSendResult(status="logged_only")
 
     url = f"{base}/bot{token}/sendMessage"
@@ -199,7 +201,9 @@ async def send_bot_dm(
             resp.raise_for_status()
         return BotSendResult(status="sent")
     except Exception as exc:
-        logger.exception("Bot DM delivery failed for chat_id=%s", chat_id)
+        from app.utils import redact_id
+
+        logger.exception("Bot DM delivery failed for chat=%s", redact_id(chat_id))
         return BotSendResult(status="failed", error_message=str(exc))
 
 

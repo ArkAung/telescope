@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import string
 from datetime import UTC, datetime
@@ -11,6 +12,14 @@ _CODE_ALPHABET = string.ascii_uppercase + string.digits
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def redact_id(value: object) -> str:
+    """Return a short one-way correlation hash so logs never contain raw user identifiers."""
+    raw = str(value or "").strip()
+    if not raw:
+        return "empty"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
 
 
 def generate_bot_link_token(length: int = 10) -> str:

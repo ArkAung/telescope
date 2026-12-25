@@ -13,6 +13,7 @@ import httpx
 
 from app.bot import LIST_TYPE_LABELS, format_match_dm, send_bot_dm
 from app.config import Settings
+from app.utils import redact_id
 
 logger = logging.getLogger(__name__)
 
@@ -147,10 +148,9 @@ async def send_match_notification(
         or (provider == "smtp" and not settings.smtp_host)
     ):
         logger.info(
-            "NOTIFICATION [console] to=%s subject=%r\n%s",
-            recipient,
-            subject,
-            plain_text,
+            "NOTIFICATION [console] recipient=%s subject_len=%d",
+            redact_id(recipient),
+            len(subject),
         )
         return SendResult(status="logged_only")
 

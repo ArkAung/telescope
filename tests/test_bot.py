@@ -233,16 +233,16 @@ async def test_unlinked_bot_dm_match_not_consumed_before_link(tmp_path: Path) ->
         notify_once=True,
     )
 
+    # Unlinked web alert starts as pending_link so abandoned alerts are never scanned
+    assert sub["status"] == "pending_link"
+    assert sub["id"] not in [s["id"] for s in db.list_active_subscriptions()]
+
     # Background scan runs before user has linked their chat -> pending_link
     scan_matches = await match_and_notify_for_entries(settings, db, db.list_entries(), subscriptions=[sub])
     assert len(scan_matches) == 1
     assert scan_matches[0]["notification_status"] == "pending_link"
 
-    # Subscription must remain active so linking still delivers the alert
-    active_ids = [s["id"] for s in db.list_active_subscriptions()]
-    assert sub["id"] in active_ids
-
-    # User taps Start with link token -> match is immediately delivered
+    # User taps Start with link token -> flips to active and immediately delivers the match
     reply = await handle_bot_update_rich(
         settings, db, {"message": {"chat": {"id": 7007}, "text": f"/start {sub['bot_link_token']}"}}
     )

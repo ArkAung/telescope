@@ -439,6 +439,7 @@ class Database:
         unsub_token = secrets.token_urlsafe(24)
         link_token = generate_bot_link_token()
         now = utc_now_iso()
+        initial_status = "pending_link" if (notify_channel == "bot_dm" and bot_chat_id is None) else "active"
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -446,7 +447,7 @@ class Database:
                     name, normalized_name, masked_identifier, notify_channel, email,
                     bot_chat_id, bot_link_token, notify_once, status, unsubscribe_token, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name.strip(),
@@ -457,6 +458,7 @@ class Database:
                     str(bot_chat_id) if bot_chat_id is not None else None,
                     link_token,
                     1 if notify_once else 0,
+                    initial_status,
                     unsub_token,
                     now,
                 ),
@@ -476,7 +478,13 @@ class Database:
             if not row:
                 return None
             conn.execute(
-                "UPDATE subscriptions SET bot_chat_id = ?, notify_channel = 'bot_dm' WHERE id = ?",
+                """
+                UPDATE subscriptions
+                SET bot_chat_id = ?,
+                    notify_channel = 'bot_dm',
+                    status = CASE WHEN status = 'pending_link' THEN 'active' ELSE status END
+                WHERE id = ?
+                """,
                 (str(chat_id), row["id"]),
             )
             updated = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (row["id"],)).fetchone()
@@ -509,6 +517,11 @@ class Database:
                 "UPDATE subscriptions SET status = 'matched', matched_at = ? WHERE id = ?",
                 (utc_now_iso(), subscription_id),
             )
+
+    def get_subscription_by_unsubscribe_token(self, token: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM subscriptions WHERE unsubscribe_token = ?", (token,)).fetchone()
+            return dict(row) if row else None
 
     def unsubscribe_by_token(self, token: str) -> dict[str, Any] | None:
         with self.connect() as conn:

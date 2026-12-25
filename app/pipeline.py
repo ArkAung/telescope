@@ -10,7 +10,6 @@ from typing import Any
 from app.config import Settings
 from app.matcher import match_subscription
 from app.notifier import send_match_notification
-from app.scraper import download_image, fetch_recent_posts
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +195,8 @@ async def run_scan(
     if not feed_url:
         logger.info("SOURCE_FEED_URL is not configured; skipping scan.")
         return ScanSummary(run_id=0, status="not_configured")
+
+    from app.scraper import download_image, fetch_recent_posts
 
     if _scan_lock.locked():
         logger.info("Scan already running; skipping overlapping trigger.")

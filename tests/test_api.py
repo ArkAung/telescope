@@ -264,11 +264,19 @@ def test_unsubscribe_and_admin_scan_guard(tmp_path: Path) -> None:
     unsub_url = sub.json()["unsubscribe_url"]
     token = unsub_url.split("token=")[-1]
 
+    # GET /unsubscribe must only render a confirmation form (safe against link-preview bots)
     page = client.get(unsub_url)
     assert page.status_code == 200
-    assert "unsubscribed" in page.text.lower()
+    assert "confirm stop alert" in page.text.lower()
+    assert 'method="post"' in page.text.lower()
+    assert page.headers.get("cache-control") == "no-store"
 
-    api_unsub = client.get("/api/unsubscribe", params={"token": token})
+    # Explicit POST /unsubscribe completes the unsubscribe
+    confirm_page = client.post("/unsubscribe", content=f"token={token}", headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert confirm_page.status_code == 200
+    assert "you are unsubscribed" in confirm_page.text.lower()
+
+    api_unsub = client.post("/api/unsubscribe", params={"token": token})
     assert api_unsub.status_code == 200
     assert api_unsub.json()["status"] == "unsubscribed"
 
@@ -635,5 +643,41 @@ def test_static_cache_control_and_gzip_compression(tmp_path: Path) -> None:
     assert js.status_code == 200
     assert js.headers.get("content-encoding") == "gzip"
     assert "max-age=300" in js.headers.get("cache-control", "")
+
+
+def test_corp_header_pending_link_lifecycle_and_daily_cap(tmp_path: Path) -> None:
+    from app.security import SlidingWindowLimiter
+
+    client, db = _make_client(tmp_path, bot_webhook_secret="wh-secret")
+    home = client.get("/")
+    assert home.headers.get("cross-origin-resource-policy") == "same-origin"
+
+    # Unlinked web alert starts as pending_link and is excluded from active scans
+    sub_res = client.post("/api/subscriptions", json={"name": "Jordan Blake", "notify_channel": "bot_dm"})
+    assert sub_res.status_code == 201
+    body = sub_res.json()
+    assert body["status"] == "pending_link"
+    assert db.list_active_subscriptions() == []
+
+    # Linking in bot activates it
+    linked = db.link_bot_chat(body["bot_link_token"], "55555")
+    assert linked is not None and linked["status"] == "active"
+    assert len(db.list_active_subscriptions()) == 1
+
+    # SlidingWindowLimiter preserves 24h bucket during _prune
+    lim = SlidingWindowLimiter(max_keys=100)
+    lim.check("subscribe_daily", "1.2.3.4", limit=25, window_seconds=86400)
+    lim._prune(now=1e9)  # far future only drops after 24h
+    assert ("subscribe_daily", "1.2.3.4") not in lim._buckets
+    lim.check("subscribe_daily", "5.6.7.8", limit=25, window_seconds=86400)
+    lim._prune(now=lim._buckets[("subscribe_daily", "5.6.7.8")][-1] + 1800.0)  # 30m later must still be kept
+    assert ("subscribe_daily", "5.6.7.8") in lim._buckets
+
+    # Verify daily cap (25/day) fires independently of per-minute cap (10/min)
+    app_lim = client.app.state.limiter  # type: ignore[attr-defined]
+    for _ in range(25):
+        app_lim.check("subscribe_daily", "testclient", limit=25, window_seconds=86400)
+    over = client.post("/api/subscriptions", json={"name": "Taylor Reed", "notify_channel": "bot_dm"})
+    assert over.status_code == 429
 
 

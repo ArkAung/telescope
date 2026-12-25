@@ -347,19 +347,29 @@ def test_subscription_counters_stay_synced_in_meta_stats() -> None:
     assert initial["active_subscriptions"] == 0
     assert initial["matched_subscriptions"] == 0
 
-    sub1 = db.create_subscription("ALEX MORGAN", "ALEX MORGAN", None)
-    sub2 = db.create_subscription("JANE DOE", "JANE DOE", None)
+    # Unlinked web alert starts pending_link and must NOT inflate active_subscriptions
+    pending = db.create_subscription("PENDING WEB", "PENDING WEB", None)
+    assert pending["status"] == "pending_link"
+    assert db.get_stats()["active_subscriptions"] == 0
+
+    # Linking flips pending_link -> active and increments active_subscriptions by 1
+    linked = db.link_bot_chat(pending["bot_link_token"], "1001")
+    assert linked is not None and linked["status"] == "active"
+    assert db.get_stats()["active_subscriptions"] == 1
+
+    sub1 = db.create_subscription("ALEX MORGAN", "ALEX MORGAN", None, bot_chat_id="1002")
+    sub2 = db.create_subscription("JANE DOE", "JANE DOE", None, bot_chat_id="1003")
     db.mark_subscription_matched(sub1["id"])
 
     db_fresh, client_fresh = _make_db(store)
     stats = db_fresh.get_stats()
-    assert stats["active_subscriptions"] == 1
+    assert stats["active_subscriptions"] == 2
     assert stats["matched_subscriptions"] == 1
     assert client_fresh.collection("subscriptions").count_calls == 0
 
     db_fresh.unsubscribe_by_token(sub2["unsubscribe_token"])
     stats_after = db_fresh.get_stats()
-    assert stats_after["active_subscriptions"] == 0
+    assert stats_after["active_subscriptions"] == 1
     assert stats_after["matched_subscriptions"] == 1
 
 
@@ -424,3 +434,68 @@ def test_stale_cache_fallback_on_quota_and_retry_error() -> None:
     ):
         assert db.get_stats()["posts_count"] == 1
         assert db.search_entries(query="SAM")[0]["raw_name"] == "SAM LEE"
+
+
+def test_no_raw_identifier_stored_and_single_flight_search_index() -> None:
+    import threading
+    import time as time_mod
+
+    store: dict[str, dict[str, dict[str, Any]]] = {}
+    db1, _ = _make_db(store)
+    db1.save_post_bundle(
+        {"post_id": 404, "source_name": "sample", "source_url": "https://example.com/404", "status": "processed"},
+        [
+            {
+                "image_index": 0,
+                "image_url": "https://example.com/404.jpg",
+                "image_sha256": "sha4",
+                "doc_type": "dated_id_table",
+                "entries": [
+                    {
+                        "row_number": 1,
+                        "raw_name": "ALPHABETA GAMMA",
+                        "normalized_name": "ALPHABETA GAMMA",
+                        "raw_identifier": "XY998877",
+                        "masked_identifier": "XY99**77",
+                    }
+                ],
+            }
+        ],
+    )
+    # Data minimization: rawIdentifier must NEVER be persisted in posts/{postId}
+    saved_entry = store["posts"]["404"]["images"]["0"]["entries"][0]
+    assert "rawIdentifier" not in saved_entry
+    assert saved_entry["maskedIdentifier"] == "XY99**77"
+
+    # Build meta/search_index on db1
+    assert len(db1.search_entries(query="ALPHA GAMMA")) == 1
+
+    # Cold instance: 10 concurrent threads hit search_entries simultaneously -> only 1 meta/search_index read!
+    db2, client2 = _make_db(store)
+    orig_read = db2._read_search_index
+    read_calls = 0
+    read_lock = threading.Lock()
+
+    def _slow_read() -> list[dict[str, Any]] | None:
+        nonlocal read_calls
+        time_mod.sleep(0.05)
+        with read_lock:
+            read_calls += 1
+        return orig_read()
+
+    db2._read_search_index = _slow_read  # type: ignore[method-assign]
+    results_list: list[int] = []
+    threads = [
+        threading.Thread(
+            target=lambda: results_list.append(len(db2.search_entries(query="ALPHA GAMMA", masked_identifier="XY99**77")))
+        )
+        for _ in range(10)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    assert results_list == [1] * 10
+    assert read_calls == 1
+    assert client2.collection("posts").stream_calls == 0
