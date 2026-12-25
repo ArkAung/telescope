@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # Branding / localization
     app_name: str = "Telescope"
     app_locale: Literal["en", "my"] = "en"
+    hero_subtitle_en: str = ""
+    hero_subtitle_my: str = ""
+    id_label_en: str = ""
+    id_label_my: str = ""
 
     # Web feed source
     source_feed_url: str = ""

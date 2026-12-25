@@ -193,3 +193,29 @@ async def test_bot_my_locale_buttons_and_brand_name(tmp_path: Path) -> None:
     assert "Wait & Watch" in dm and "Telescope" not in dm
 
 
+async def test_bot_my_locale_custom_id_label(tmp_path: Path) -> None:
+    _, db = _setup(tmp_path)
+    custom_label = "စာရင်းနံပါတ် အစ နဲ့ အဆုံး"
+    settings = Settings(
+        data_dir=str(tmp_path),
+        app_name="Wait & Watch",
+        app_locale="my",
+        id_label_my=custom_label,
+        source_label="Published Lists",
+        bot_api_base_url="",
+        bot_token=None,
+    )
+    chat = {"id": 6006}
+
+    search_prompt = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "🔍 အမည်ရှာရန်"}})
+    assert search_prompt is not None
+    assert custom_label in search_prompt.text
+    assert "နံပါတ်အတို" not in search_prompt.text
+
+    await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "🔔 စောင့်ကြည့်ရန်"}})
+    watch_id_prompt = await handle_bot_update_rich(settings, db, {"message": {"chat": chat, "text": "TAYLOR LEE"}})
+    assert watch_id_prompt is not None
+    assert custom_label in watch_id_prompt.text
+    assert "နံပါတ်အတို" not in watch_id_prompt.text
+
+

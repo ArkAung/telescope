@@ -74,7 +74,7 @@
     my: {
       heroTitle: "သင့်အမည်ကို ချက်ချင်း ရှာဖွေပါ!",
       heroSubtitle:
-        "စာရင်းတွေထဲမှာ ကိုယ့်အမည် ပါ/မပါ ချက်ချင်းရှာနိုင်ပါတယ် — မပါသေးရင် အခမဲ့ စောင့်ကြည့်ပေးဖို့ မှတ်ထားနိုင်ပါတယ်။",
+        "စာရင်းတွေထဲမှာ ကိုယ့်အမည် ပါ/မပါ ချက်ချင်းရှာနိုင်ပါတယ် — မပါသေးရင် စောင့်ကြည့်ပေးဖို့ မှတ်ထားနိုင်ပါတယ်။",
       tabSearch: "ရှာဖွေမည်",
       tabWatch: "စောင့်ကြည့်မည်",
       searchPlaceholder: "အင်္ဂလိပ်အမည် ရိုက်ထည့်ပါ (ဥပမာ - ALEX MORGAN)",
@@ -97,11 +97,11 @@
       verifyBtn: "မူရင်းပို့စ် ဖွင့်ကြည့်ရန်",
       watchAnotherBtn: "အခြားအမည် စောင့်ကြည့်ရန်",
       notFoundTitle: "စာရင်းထဲမှာ မတွေ့သေးပါ",
-      notFoundText: (q) => `「${q}」 ကို လက်ရှိစာရင်းများထဲမှာ မတွေ့သေးပါ။ နောက်ထွက်မယ့် စာရင်းတွေမှာ အခမဲ့ စောင့်ကြည့်ပေးရမလား?`,
+      notFoundText: (q) => `「${q}」 ကို လက်ရှိစာရင်းများထဲမှာ မတွေ့သေးပါ။ နောက်ထွက်မယ့် စာရင်းတွေမှာ စောင့်ကြည့်ပေးရမလား?`,
       notFoundEmptyText: "တိုက်ဆိုင်တဲ့ အမည် မတွေ့သေးပါ။ အမည်အတိုနဲ့ ထပ်ရှာကြည့်ပါ (သို့) စောင့်ကြည့်ပေးဖို့ မှတ်ထားနိုင်ပါတယ်။",
       watchThisNameBtn: (q) => `「${q}」 ကို စောင့်ကြည့်မည်`,
       watchIntro:
-        "အင်္ဂလိပ်အမည် ရိုက်ထည့်လိုက်ပါ။ လက်ရှိစာရင်းထဲမှာ အရင်စစ်ပေးပြီး မတွေ့သေးရင် အခမဲ့ စောင့်ကြည့်ပေးပါမယ်။",
+        "အင်္ဂလိပ်အမည် ရိုက်ထည့်လိုက်ပါ။ လက်ရှိစာရင်းထဲမှာ အရင်စစ်ပေးပြီး မတွေ့သေးရင် စောင့်ကြည့်ပေးပါမယ်။",
       subNameLabel: "အင်္ဂလိပ်အမည် အပြည့်အစုံ",
       subNamePlaceholder: "ဥပမာ - ALEX MORGAN",
       partialIdToggleClosed: "+ နံပါတ်အတို ၆ လုံး ထည့်ရန် (မထည့်လည်းရပါတယ်)",
@@ -148,6 +148,12 @@
   let userChoseLocale = false;
   let healthLoaded = false;
   let currentAppName = "Telescope";
+  const customCopy = {
+    heroSubtitleEn: "",
+    heroSubtitleMy: "",
+    idLabelEn: "",
+    idLabelMy: "",
+  };
   let currentBotHandle = "";
   let currentBotDeepLinkBase = "";
   let lastHealthData = null;
@@ -157,7 +163,38 @@
   let searchIdOpen = false;
   let partialIdOpen = false;
 
-  const t = () => I18N[locale] || I18N.en;
+  function t() {
+    const base = I18N[locale] || I18N.en;
+    if (locale === "my") {
+      const idLabel = customCopy.idLabelMy || "နံပါတ်အတို";
+      return {
+        ...base,
+        heroSubtitle: customCopy.heroSubtitleMy || base.heroSubtitle,
+        searchIdToggleClosed: `+ ${idLabel} တွဲရှာရန် (မထည့်လည်းရပါတယ်)`,
+        searchIdToggleOpen: `− ${idLabel} မထည့်တော့ပါ`,
+        searchIdLabel: `${idLabel} (ရှေ့စာလုံး ၂ + ဂဏန်း ၂ + နောက်ဂဏန်း ၂)`,
+        metaId: idLabel,
+        partialIdToggleClosed: `+ ${idLabel} ထည့်ရန် (မထည့်လည်းရပါတယ်)`,
+        partialIdToggleOpen: `− ${idLabel} မထည့်တော့ပါ (အမည်တစ်ခုတည်း)`,
+        errPartialIncomplete: `အကွက် ၂ ခုလုံး ဖြည့်ပေးပါ (ဥပမာ AB12 နဲ့ 56)၊ မထည့်ချင်ရင် ${idLabel} ကို ပြန်ပိတ်ထားနိုင်ပါတယ်။`,
+      };
+    }
+    const idLabel = customCopy.idLabelEn;
+    return {
+      ...base,
+      heroSubtitle: customCopy.heroSubtitleEn || base.heroSubtitle,
+      ...(idLabel
+        ? {
+            searchIdToggleClosed: `+ Add optional ${idLabel}`,
+            searchIdToggleOpen: `− Hide optional ${idLabel}`,
+            searchIdLabel: `${idLabel} (optional — first 2 letters + 2 digits + last 2 digits)`,
+            metaId: idLabel,
+            partialIdToggleClosed: `+ Add optional ${idLabel} (more accurate)`,
+            partialIdToggleOpen: `− Skip optional ${idLabel} (name only)`,
+          }
+        : {}),
+    };
+  }
 
   const esc = (str) =>
     String(str ?? "")
@@ -546,6 +583,10 @@
       lastHealthData = data;
       healthLoaded = true;
       if (data.app_name) currentAppName = data.app_name;
+      customCopy.heroSubtitleEn = (data.hero_subtitle_en || "").trim();
+      customCopy.heroSubtitleMy = (data.hero_subtitle_my || "").trim();
+      customCopy.idLabelEn = (data.id_label_en || "").trim();
+      customCopy.idLabelMy = (data.id_label_my || "").trim();
       currentBotHandle = data.bot_handle || "";
       currentBotDeepLinkBase = data.bot_deep_link_base || "";
       if (!userChoseLocale && (data.app_locale === "my" || data.app_locale === "en")) {

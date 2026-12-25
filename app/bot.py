@@ -227,12 +227,13 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
     ])
 
 
-def _prompt_search(locale: str) -> str:
+def _prompt_search(locale: str, id_label_my: str = "") -> str:
     if locale == "my":
+        label = id_label_my.strip() or "နံပါတ်အတို"
         return (
             "ဘယ်အမည်ကို ရှာချင်ပါသလဲ?\n\n"
             "အင်္ဂလိပ်လို အမည်ရိုက်ထည့်ပေးပါ (ဥပမာ - ALEX MORGAN)။\n"
-            "နံပါတ်အတို ၆ လုံး ထပ်ထည့်ပြီးလည်း ရှာနိုင်ပါတယ် (ဥပမာ - ALEX MORGAN AB1256)။"
+            f"{label} ထပ်ထည့်ပြီးလည်း ရှာနိုင်ပါတယ် (ဥပမာ - ALEX MORGAN AB1256)။"
         )
     return (
         "Who would you like to search for?\n\n"
@@ -256,15 +257,16 @@ def _prompt_short_name(locale: str) -> str:
     return "Please enter a full English name (at least 2 letters)."
 
 
-def _prompt_watch_id(clean_name: str, locale: str) -> str:
+def _prompt_watch_id(clean_name: str, locale: str, id_label_my: str = "") -> str:
     b = _btns(locale)
     if locale == "my":
+        label = id_label_my.strip() or "နံပါတ်အတို"
         return (
             f"မှတ်ထားပါပြီ: {clean_name} ✅\n\n"
-            "နာမည်တူတွေနဲ့ မမှားအောင် နံပါတ်အတို ၆ လုံး "
+            f"နာမည်တူတွေနဲ့ မမှားအောင် {label} "
             "(ရှေ့စာလုံး ၂ လုံး + ဂဏန်း ၂ လုံး + နောက်ဆုံးဂဏန်း ၂ လုံး၊ ဥပမာ - AB1256) "
             "ထပ်ထည့်ချင်ပါသလား?\n\n"
-            f"မထည့်ချင်ရင် 「{b['skip_id']}」 ကိုနှိပ်ပါ (သို့) နံပါတ်အတို ၆ လုံး ရိုက်ထည့်ပေးပါ —"
+            f"မထည့်ချင်ရင် 「{b['skip_id']}」 ကိုနှိပ်ပါ (သို့) {label} ရိုက်ထည့်ပေးပါ —"
         )
     return (
         f"Got it: {clean_name}\n\n"
@@ -488,7 +490,7 @@ async def handle_bot_update_rich(
     # 2. Persistent main-menu button taps always reset any previous prompt
     if text in _ALL_BTN_SEARCH:
         db.set_bot_session(chat_id, "awaiting_search")
-        return BotReply(chat_id, _prompt_search(locale), cancel_markup(locale))
+        return BotReply(chat_id, _prompt_search(locale, settings.id_label_my), cancel_markup(locale))
 
     if text in _ALL_BTN_WATCH:
         db.set_bot_session(chat_id, "awaiting_watch_name")
@@ -536,7 +538,7 @@ async def handle_bot_update_rich(
         if cmd == "/search":
             if not args:
                 db.set_bot_session(chat_id, "awaiting_search")
-                return BotReply(chat_id, _prompt_search(locale), cancel_markup(locale))
+                return BotReply(chat_id, _prompt_search(locale, settings.id_label_my), cancel_markup(locale))
             return BotReply(chat_id, _run_search_reply(db, args, locale), menu)
 
         if cmd == "/list":
@@ -567,7 +569,11 @@ async def handle_bot_update_rich(
                 return BotReply(chat_id, reply_text, menu)
 
             db.set_bot_session(chat_id, "awaiting_watch_id", pending_name=clean_name)
-            return BotReply(chat_id, _prompt_watch_id(clean_name, locale), id_choice_markup(locale))
+            return BotReply(
+                chat_id,
+                _prompt_watch_id(clean_name, locale, settings.id_label_my),
+                id_choice_markup(locale),
+            )
 
         if state == "awaiting_watch_id":
             pending_name = (session.get("pending_name") or "").strip()

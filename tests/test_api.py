@@ -58,6 +58,33 @@ def test_health_and_homepage(tmp_path: Path) -> None:
     assert data["source_configured"] is False
     assert data["entries_count"] == 0
     assert data["active_subscriptions"] == 0
+    assert data["hero_subtitle_en"] == ""
+    assert data["hero_subtitle_my"] == ""
+    assert data["id_label_en"] == ""
+    assert data["id_label_my"] == ""
+
+
+def test_health_exposes_runtime_copy_overrides(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=str(tmp_path),
+        source_feed_url="",
+        source_label="Sample Feed",
+        storage_backend="sqlite",
+        enable_scheduler=False,
+        hero_subtitle_en="Custom subtitle",
+        hero_subtitle_my="စိတ်ကြိုက် စာသား",
+        id_label_en="Entry code",
+        id_label_my="စာရင်းနံပါတ်",
+    )
+    db = Database(settings.db_path)
+    client = TestClient(create_app(settings=settings, db=db))
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["hero_subtitle_en"] == "Custom subtitle"
+    assert data["hero_subtitle_my"] == "စိတ်ကြိုက် စာသား"
+    assert data["id_label_en"] == "Entry code"
+    assert data["id_label_my"] == "စာရင်းနံပါတ်"
 
 
 def test_subscribe_email_automasks_identifier_and_matches_existing_entry(tmp_path: Path) -> None:
