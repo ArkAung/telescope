@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Telescope — Document Image List Alerts</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="hero">
+    <div class="container hero-inner">
+      <div class="brand-row">
+        <div class="logo-mark" aria-hidden="true">◎</div>
+        <div>
+          <h1 class="brand-title">Telescope</h1>
+          <p class="brand-subtitle">Automated OCR name watcher for published document image feeds</p>
+        </div>
+      </div>
+      <div class="status-pills" id="statusPills">
+        <span class="pill pill-live" id="pillSource">Watching feed</span>
+        <span class="pill" id="pillCadence">Checks every 2 days</span>
+        <span class="pill" id="pillIndexed">Loading stats…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <!-- Primary Card: Subscribe for Email Alerts -->
+    <section class="card card-primary">
+      <div class="card-header">
+        <h2>Get Email Alerts</h2>
+        <p class="muted">Enter your English name and email to get notified when your name appears. Adding a partial ID is completely optional.</p>
+      </div>
+
+      <form id="subscribeForm" class="form-stack" novalidate>
+        <div class="field">
+          <label for="subName">Full Name (English)</label>
+          <input
+            id="subName"
+            name="name"
+            type="text"
+            placeholder="e.g. ALEX MORGAN"
+            autocomplete="name"
+            required
+          />
+        </div>
+
+        <div class="field">
+          <span class="field-label" id="idModeLabel">
+            Identifier Match <span class="label-optional">(optional)</span>
+          </span>
+          <div class="mode-toggle" role="radiogroup" aria-labelledby="idModeLabel">
+            <button
+              type="button"
+              class="mode-btn active"
+              id="modeNameOnly"
+              data-mode="name_only"
+              role="radio"
+              aria-checked="true"
+            >
+              Name only (no ID)
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              id="modePartialId"
+              data-mode="partial_id"
+              role="radio"
+              aria-checked="false"
+            >
+              + Partial ID (more accurate)
+            </button>
+          </div>
+          <p class="field-helper">
+            You only need your name and email. Adding a partial ID (first 2 letters + 2 digits and last 2 digits, e.g. <code>AB12**56</code>) helps avoid false alerts if others share your name.
+          </p>
+
+          <div id="partialIdWrap" class="id-segmented-wrap hidden">
+            <div class="id-segmented">
+              <div class="seg-col seg-col-prefix">
+                <input
+                  id="subIdPrefix"
+                  type="text"
+                  maxlength="4"
+                  placeholder="AB12"
+                  autocomplete="off"
+                  autocapitalize="characters"
+                  spellcheck="false"
+                  aria-label="First 2 letters and 2 digits of identifier"
+                  class="id-seg-input mono"
+                />
+                <span class="seg-hint">First 2 letters + 2 digits</span>
+              </div>
+              <div class="seg-col seg-col-stars" aria-hidden="true">
+                <span class="id-mask-stars mono" title="Middle 2 digits never needed">**</span>
+                <span class="seg-hint">Never needed</span>
+              </div>
+              <div class="seg-col seg-col-suffix">
+                <input
+                  id="subIdSuffix"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="2"
+                  placeholder="56"
+                  autocomplete="off"
+                  aria-label="Last 2 digits of identifier"
+                  class="id-seg-input mono"
+                />
+                <span class="seg-hint">Last 2 digits</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mask-preview" id="maskPreview">
+            Name-only alert — no ID details needed. You'll be notified whenever your name matches.
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="subEmail">Email Address</label>
+          <input
+            id="subEmail"
+            name="email"
+            type="email"
+            placeholder="you@example.com"
+            autocomplete="email"
+            required
+          />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="subNotifyOnce" type="checkbox" checked />
+          <span>Stop watching automatically after my name is found once</span>
+        </label>
+
+        <button type="submit" class="btn btn-primary" id="subSubmitBtn">
+          Subscribe for Alerts
+        </button>
+      </form>
+
+      <div id="subResult" class="callout hidden" role="status" aria-live="polite"></div>
+    </section>
+
+    <!-- Secondary Card: Instant Search -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Search Recent Lists</h2>
+        <p class="muted">Check right now if your name already appeared in recently scanned document images.</p>
+      </div>
+
+      <form id="searchForm" class="search-row" novalidate>
+        <input
+          id="searchName"
+          type="search"
+          placeholder="Search by name (e.g. ALEX, MORGAN)…"
+          aria-label="Search by name"
+        />
+        <input
+          id="searchIdentifier"
+          type="search"
+          placeholder="Partial ID (e.g. AB12**56)"
+          aria-label="Search by optional partial identifier"
+          class="id-input"
+        />
+        <button type="submit" class="btn btn-secondary">Search</button>
+      </form>
+      <p class="field-helper search-helper">Identifier is optional — search by name alone, or enter 6 visible characters like <code>AB12**56</code> or <code>AB1256</code>.</p>
+
+      <div id="searchMeta" class="search-meta muted"></div>
+      <div id="searchResults" class="results-list"></div>
+    </section>
+
+    <!-- Full-Width Section: Recent Scanned Posts -->
+    <section class="card card-full">
+      <div class="section-row">
+        <div>
+          <h2>Recently Indexed Feed Posts</h2>
+          <p class="muted" id="lastScanText">Checking scan history…</p>
+        </div>
+        <button type="button" class="btn btn-outline" id="scanNowBtn">Run Scan Now</button>
+      </div>
+      <div id="scanFeedback" class="callout hidden" role="status" aria-live="polite"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Post</th>
+              <th>Posted</th>
+              <th>Detected Type</th>
+              <th>List Date(s)</th>
+              <th>Entries</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="postsTableBody">
+            <tr><td colspan="6" class="empty-cell">Loading posts…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container footer">
+    <p>
+      Independent OCR alert helper tool. Always confirm details directly on the original published image.
+    </p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
