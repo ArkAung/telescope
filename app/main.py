@@ -681,6 +681,21 @@ def create_app(settings: Settings | None = None, db: Any | None = None) -> FastA
             notify=payload.notify,
         )
 
+    @app.delete("/api/posts/{post_id}")
+    async def delete_post(
+        post_id: int,
+        response: Response,
+        x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+        db_: Any = Depends(get_db),
+        cfg_: Settings = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        _require_admin(cfg_, x_admin_key)
+        response.headers["Cache-Control"] = "no-store"
+        deleted = await asyncio.to_thread(db_.delete_post, post_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Post not found.")
+        return {"deleted": True, "post_id": post_id}
+
     @app.post("/api/scan")
     async def trigger_scan(
         payload: ScanRequest | None = None,

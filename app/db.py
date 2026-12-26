@@ -237,6 +237,13 @@ class Database:
                 ),
             )
 
+    def delete_post(self, post_id: int) -> bool:
+        """Delete a post, its notifications, and cascaded images/entries."""
+        with self.connect() as conn:
+            conn.execute("DELETE FROM notifications WHERE post_id = ?", (int(post_id),))
+            cur = conn.execute("DELETE FROM posts WHERE id = ?", (int(post_id),))
+            return cur.rowcount > 0
+
     def replace_post_image_entries(
         self,
         post_id: int,

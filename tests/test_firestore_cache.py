@@ -508,3 +508,67 @@ def test_no_raw_identifier_stored_and_single_flight_search_index() -> None:
     assert results_list == [1] * 10
     assert read_calls == 1
     assert client2.collection("posts").stream_calls == 0
+
+
+def test_delete_post_prunes_notifications_cache_and_meta() -> None:
+    store: dict[str, dict[str, dict[str, Any]]] = {}
+    db1, _ = _make_db(store)
+    db1.save_post_bundle(
+        {"post_id": 100, "source_name": "sample", "source_url": "https://example.com/100", "status": "processed"},
+        [
+            {
+                "image_index": 0,
+                "image_url": "https://example.com/100.jpg",
+                "image_sha256": "sha100",
+                "doc_type": "dated_id_table",
+                "entries": [{"raw_name": "KEEP PERSON", "normalized_name": "KEEP PERSON"}],
+            }
+        ],
+    )
+    db1.save_post_bundle(
+        {"post_id": 999999, "source_name": "smoke_test", "source_url": "https://example.com", "status": "processed"},
+        [
+            {
+                "image_index": 0,
+                "image_url": "",
+                "image_sha256": "sha999",
+                "doc_type": "name_id_list",
+                "entries": [
+                    {
+                        "raw_name": "SMOKE PERSON",
+                        "normalized_name": "SMOKE PERSON",
+                        "masked_identifier": "ZZ99**00",
+                    }
+                ],
+            }
+        ],
+    )
+    db1.record_notification("sub1", "999999_0_1", 999999, "logged_only")
+    db1.record_notification("sub2", "100_0_1", 100, "sent")
+    # Populate meta/search_index, meta/ingest_state, and meta/stats via cold-like rebuild
+    assert len(db1.search_entries(query="SMOKE")) == 1
+    assert db1.get_ingest_state()["posts_count"] == 2
+    assert db1.get_stats()["entries_count"] == 2
+
+    # Cold instance (no _posts_cache) deletes post 999999
+    db2, _ = _make_db(store)
+    assert db2.delete_post(999999) is True
+    assert db2.delete_post(999999) is False
+    assert "999999" not in store["posts"]
+    # Only notification for post 999999 was removed
+    assert len(store["notifications"]) == 1
+    remaining_notif = next(iter(store["notifications"].values()))
+    assert remaining_notif["postId"] == 100
+
+    # Incremental meta/index updates stayed consistent
+    assert db2.search_entries(query="SMOKE") == []
+    assert len(db2.search_entries(query="KEEP")) == 1
+    state = db2.get_ingest_state()
+    assert state["processed_post_ids"] == [100]
+    assert state["processed_image_hashes"] == ["sha100"]
+    assert state["posts_count"] == 1
+    assert state["entries_count"] == 1
+    stats = db2.get_stats()
+    assert stats["posts_count"] == 1
+    assert stats["entries_count"] == 1
+

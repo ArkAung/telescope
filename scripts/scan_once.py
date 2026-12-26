@@ -15,8 +15,9 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.bot import send_bot_dm
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import Database
+from app.matcher import normalize_identifier, normalize_name
 from app.ocr import (
     ExtractedEntry,
     OcrPageResult,
@@ -28,6 +29,7 @@ from app.ocr import (
 )
 from app.pipeline import run_scan
 from app.scraper import download_image, fetch_recent_posts, is_excluded_by_caption
+from app.utils import utc_now_iso
 
 _MEDIA_DOC_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".pdf")
 
@@ -106,6 +108,30 @@ async def _download_with_limit(sem: asyncio.Semaphore, url: str) -> tuple[bytes 
             return data, None
         except Exception as exc:
             return None, str(exc)
+
+
+async def _dispatch_match_dms(settings: Settings, matches: list[dict[str, Any]]) -> tuple[int, int]:
+    """Send direct messages for logged_only bot_dm matches returned by /api/ingest."""
+    dms_sent = 0
+    dms_failed = 0
+    for m in matches:
+        if (
+            m.get("notify_channel") == "bot_dm"
+            and m.get("notification_status") == "logged_only"
+            and m.get("bot_chat_id")
+            and m.get("dm_text")
+        ):
+            dm_res = await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
+            if dm_res.status == "sent":
+                dms_sent += 1
+            else:
+                dms_failed += 1
+            err_suffix = f" error={dm_res.error_message}" if dm_res.error_message else ""
+            print(
+                f"  [DM] subscription={m.get('subscription_id')} status={dm_res.status}{err_suffix}",
+                flush=True,
+            )
+    return dms_sent, dms_failed
 
 
 async def _scan_and_ingest(
@@ -412,23 +438,11 @@ async def _scan_and_ingest(
                 )
 
                 if not backfill:
-                    for m in res_json.get("matches") or []:
-                        if (
-                            m.get("notify_channel") == "bot_dm"
-                            and m.get("notification_status") == "logged_only"
-                            and m.get("bot_chat_id")
-                            and m.get("dm_text")
-                        ):
-                            dm_res = await send_bot_dm(settings, str(m["bot_chat_id"]), str(m["dm_text"]))
-                            if dm_res.status == "sent":
-                                totals["dms_sent"] += 1
-                            else:
-                                totals["dms_failed"] += 1
-                            err_suffix = f" error={dm_res.error_message}" if dm_res.error_message else ""
-                            print(
-                                f"  [DM] subscription={m.get('subscription_id')} status={dm_res.status}{err_suffix}",
-                                flush=True,
-                            )
+                    dms_sent, dms_failed = await _dispatch_match_dms(
+                        settings, res_json.get("matches") or []
+                    )
+                    totals["dms_sent"] += dms_sent
+                    totals["dms_failed"] += dms_failed
                     for p in batch_posts:
                         if p.photo_urls or p.post_id in excluded_post_ids:
                             continue
@@ -459,6 +473,113 @@ async def _scan_and_ingest(
     return totals
 
 
+async def _run_smoke_test(
+    ingest_url: str,
+    admin_key: str | None,
+    smoke_name: str,
+    smoke_id: str | None = None,
+    post_id: int = 999999,
+    keep_post: bool = False,
+) -> dict[str, Any]:
+    """Send a synthetic post through /api/ingest, dispatch match DMs, and delete the synthetic post."""
+    settings = get_settings()
+    cleaned_name = smoke_name.strip()
+    norm_name = normalize_name(cleaned_name)
+    if not norm_name:
+        raise SystemExit("Invalid --smoke-test-name: must contain a non-empty name.")
+
+    masked_id: str | None = None
+    if smoke_id and smoke_id.strip():
+        masked_id = normalize_identifier(smoke_id)
+        if not masked_id:
+            raise SystemExit(
+                "Invalid --smoke-test-id: use first 2 letters + 2 digits and last 2 digits (e.g. ZZ9900)."
+            )
+
+    base_url = ingest_url.rstrip("/")
+    now = utc_now_iso()
+    list_date = now[:10]
+    synthetic_post = {
+        "post_id": int(post_id),
+        "source_name": "smoke_test",
+        "source_url": base_url,
+        "posted_at": now,
+        "caption": "Synthetic alert smoke test",
+        "context_caption": "",
+        "photo_count": 1,
+        "doc_count": 0,
+        "status": "processed",
+        "images": [
+            {
+                "image_index": 0,
+                "image_url": "",
+                "image_sha256": None,
+                "message_url": base_url,
+                "doc_type": "name_id_list",
+                "list_date": list_date,
+                "ocr_engine": "smoke_test",
+                "entries": [
+                    {
+                        "row_number": 1,
+                        "raw_name": cleaned_name.upper(),
+                        "normalized_name": norm_name,
+                        "raw_identifier": None,
+                        "masked_identifier": masked_id,
+                        "from_category": None,
+                        "to_category": None,
+                        "list_date": list_date,
+                        "list_type": "name_id_list",
+                    }
+                ],
+            }
+        ],
+    }
+
+    headers = {"Content-Type": "application/json"}
+    if admin_key:
+        headers["X-Admin-Key"] = admin_key
+
+    cleaned_up = False
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        try:
+            resp = await _request_with_retry(
+                client,
+                "POST",
+                f"{base_url}/api/ingest",
+                headers=headers,
+                json={"posts": [synthetic_post], "notify": True},
+            )
+            resp.raise_for_status()
+            res_json = resp.json()
+            dms_sent, dms_failed = await _dispatch_match_dms(settings, res_json.get("matches") or [])
+        finally:
+            if not keep_post:
+                try:
+                    del_resp = await _request_with_retry(
+                        client,
+                        "DELETE",
+                        f"{base_url}/api/posts/{int(post_id)}",
+                        headers=headers,
+                    )
+                    cleaned_up = del_resp.status_code == 200
+                    if not cleaned_up:
+                        print(
+                            f"  [WARN] smoke-test cleanup DELETE /api/posts/{int(post_id)} -> HTTP {del_resp.status_code}",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"  [WARN] smoke-test cleanup failed: {exc}", flush=True)
+
+    return {
+        "status": "completed",
+        "post_id": int(post_id),
+        "matches_found": int(res_json.get("matches_found", 0)),
+        "dms_sent": dms_sent,
+        "dms_failed": dms_failed,
+        "cleaned_up": cleaned_up,
+    }
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(description="Run a single web-feed scan cycle or historical backfill")
     parser.add_argument("--feed-url", default=None, help="Override SOURCE_FEED_URL for this run")
@@ -476,10 +597,26 @@ async def _main() -> None:
     )
     parser.add_argument("--ingest-url", default=None, help="Optional remote Telescope base URL to push OCR results to")
     parser.add_argument("--admin-key", default=None, help="Optional X-Admin-Key for /api/ingest")
+    parser.add_argument("--smoke-test-name", default=None, help="Run a self-cleaning synthetic alert smoke test for this name")
+    parser.add_argument("--smoke-test-id", default=None, help="Optional masked identifier for --smoke-test-name")
+    parser.add_argument("--smoke-test-post-id", type=int, default=999999, help="Synthetic post ID for smoke test")
     args = parser.parse_args()
 
     pages = 200 if args.all else args.pages
     settings = get_settings()
+    if args.smoke_test_name is not None and args.smoke_test_name.strip():
+        if not args.ingest_url:
+            raise SystemExit("--ingest-url is required when using --smoke-test-name.")
+        res = await _run_smoke_test(
+            ingest_url=args.ingest_url,
+            admin_key=args.admin_key or settings.admin_api_key,
+            smoke_name=args.smoke_test_name,
+            smoke_id=args.smoke_test_id,
+            post_id=args.smoke_test_post_id,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+        return
+
     if args.ingest_url:
         feed_url = (args.feed_url or settings.source_feed_url).strip()
         if not feed_url:

@@ -635,6 +635,92 @@ class FirestoreDatabase:
         except Exception as exc:
             logger.warning("Could not incrementally update meta docs: %s", exc)
 
+    def delete_post(self, post_id: int) -> bool:
+        """Delete a post, its notification logs, and update caches/meta docs."""
+        pid = int(post_id)
+        post_ref = self.posts.document(str(pid))
+        snap = post_ref.get(retry=_FAST_RETRY, timeout=10.0)
+        if not snap.exists:
+            return False
+
+        data = snap.to_dict() or {}
+        status = str(data.get("status") or "")
+        entry_count = int(data.get("entryCount", 0))
+        removed_hashes = {str(h) for h in (data.get("imageHashes") or []) if h}
+
+        post_ref.delete(retry=_FAST_RETRY, timeout=10.0)
+
+        notif_docs = (
+            self.notifications.where(filter=FieldFilter("postId", "==", pid))
+            .stream(retry=_FAST_RETRY, timeout=10.0)
+        )
+        for notif_doc in notif_docs:
+            notif_doc.reference.delete(retry=_FAST_RETRY, timeout=10.0)
+
+        now = utc_now_iso()
+        if self._posts_cache is not None:
+            self._posts_cache.pop(pid, None)
+            self._posts_cache_ts = time.monotonic()
+            rebuilt = self._rebuild_entries_cache(self._posts_cache)
+            self._sync_meta_from_posts_cache()
+            self._write_search_index(rebuilt)
+        else:
+            try:
+                base_entries = self._entries_cache
+                if base_entries is None:
+                    base_entries = self._read_search_index()
+                if base_entries is not None:
+                    filtered = [e for e in base_entries if int(e["post_id"]) != pid]
+                    self._set_entries_cache(filtered)
+                    self._write_search_index(filtered)
+            except Exception as exc:
+                logger.warning("Could not incrementally prune meta/search_index on delete: %s", exc)
+
+            try:
+                meta_snap = self.meta.document("ingest_state").get(retry=_FAST_RETRY, timeout=10.0)
+                if meta_snap.exists:
+                    meta_data = meta_snap.to_dict() or {}
+                    processed_ids = {int(p) for p in (meta_data.get("processedPostIds") or [])}
+                    known_hashes = {str(h) for h in (meta_data.get("processedImageHashes") or []) if h}
+                    was_processed = pid in processed_ids
+                    processed_ids.discard(pid)
+                    known_hashes -= removed_hashes
+                    posts_count = max(
+                        0,
+                        int(meta_data.get("postsCount", len(processed_ids)))
+                        - (1 if (was_processed or status in _COMPLETED_STATUSES) else 0),
+                    )
+                    entries_count = max(0, int(meta_data.get("entriesCount", 0)) - entry_count)
+                    self.meta.document("ingest_state").set(
+                        {
+                            "processedPostIds": sorted(processed_ids),
+                            "processedImageHashes": sorted(known_hashes),
+                            "postsCount": posts_count,
+                            "entriesCount": entries_count,
+                            "updatedAt": now,
+                        },
+                        retry=_FAST_RETRY,
+                        timeout=10.0,
+                    )
+                    self.meta.document("stats").set(
+                        {
+                            "postsCount": posts_count,
+                            "entriesCount": entries_count,
+                            "updatedAt": now,
+                        },
+                        merge=True,
+                        retry=_FAST_RETRY,
+                        timeout=10.0,
+                    )
+                else:
+                    self.meta.document("stats").delete(retry=_FAST_RETRY, timeout=10.0)
+            except Exception as exc:
+                logger.warning("Could not incrementally update meta docs on delete: %s", exc)
+
+        self._stats_cache = None
+        self._stats_cache_ts = 0.0
+        return True
+
     def replace_post_image_entries(
         self,
         post_id: int,

@@ -708,3 +708,50 @@ def test_corp_header_pending_link_lifecycle_and_daily_cap(tmp_path: Path) -> Non
     assert over.status_code == 429
 
 
+def test_delete_post_endpoint_auth_and_cleanup(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path, admin_api_key="adm-secret")
+    ingest = client.post(
+        "/api/ingest",
+        headers={"X-Admin-Key": "adm-secret"},
+        json={
+            "posts": [
+                {
+                    "post_id": 999999,
+                    "source_name": "smoke_test",
+                    "source_url": "https://example.com",
+                    "status": "processed",
+                    "images": [
+                        {
+                            "image_index": 0,
+                            "doc_type": "name_id_list",
+                            "ocr_engine": "smoke_test",
+                            "entries": [
+                                {
+                                    "row_number": 1,
+                                    "raw_name": "SAMPLE SMOKE ENTRY",
+                                    "normalized_name": "SAMPLE SMOKE ENTRY",
+                                    "masked_identifier": "ZZ99**00",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "notify": False,
+        },
+    )
+    assert ingest.status_code == 200
+    assert client.post("/api/search", json={"q": "SAMPLE SMOKE ENTRY"}).json()["count"] == 1
+
+    # Missing or wrong admin key -> 401
+    assert client.delete("/api/posts/999999").status_code == 401
+    assert client.delete("/api/posts/999999", headers={"X-Admin-Key": "wrong"}).status_code == 401
+
+    # Valid admin key -> deletes post and removes entry from search
+    deleted = client.delete("/api/posts/999999", headers={"X-Admin-Key": "adm-secret"})
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "post_id": 999999}
+    assert client.post("/api/search", json={"q": "SAMPLE SMOKE ENTRY"}).json()["count"] == 0
+
+    # Deleting again -> 404
+    assert client.delete("/api/posts/999999", headers={"X-Admin-Key": "adm-secret"}).status_code == 404
