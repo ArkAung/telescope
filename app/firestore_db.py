@@ -815,6 +815,7 @@ class FirestoreDatabase:
             "notify_channel": data.get("notifyChannel", "bot_dm"),
             "email": data.get("email", ""),
             "bot_chat_id": data.get("botChatId"),
+            "bot_username": data.get("botUsername"),
             "bot_link_token": data.get("botLinkToken"),
             "notify_once": 1 if data.get("notifyOnce", True) else 0,
             "status": data.get("status", "active"),
@@ -894,6 +895,7 @@ class FirestoreDatabase:
         email: str = "",
         notify_channel: str = "bot_dm",
         bot_chat_id: str | None = None,
+        bot_username: str | None = None,
         notify_once: bool = True,
     ) -> dict[str, Any]:
         sub_id = secrets.token_urlsafe(12)
@@ -908,6 +910,7 @@ class FirestoreDatabase:
             "notifyChannel": notify_channel,
             "email": (email or "").strip().lower(),
             "botChatId": str(bot_chat_id) if bot_chat_id is not None else None,
+            "botUsername": bot_username or None,
             "botLinkToken": link_token,
             "notifyOnce": bool(notify_once),
             "status": initial_status,
@@ -922,7 +925,12 @@ class FirestoreDatabase:
             self._bump_subscription_counters(active_delta=1)
         return self._sub_to_dict(sub_id, data)
 
-    def link_bot_chat(self, link_token: str, chat_id: str) -> dict[str, Any] | None:
+    def link_bot_chat(
+        self,
+        link_token: str,
+        chat_id: str,
+        bot_username: str | None = None,
+    ) -> dict[str, Any] | None:
         code = (link_token or "").strip().upper()
         if not code:
             return None
@@ -939,12 +947,16 @@ class FirestoreDatabase:
             return None
         was_pending = data.get("status") == "pending_link"
         updates: dict[str, Any] = {"botChatId": str(chat_id), "notifyChannel": "bot_dm"}
+        if bot_username:
+            updates["botUsername"] = bot_username
         if was_pending:
             updates["status"] = "active"
             updates["expiresAt"] = firestore.DELETE_FIELD
         snap.reference.update(updates, retry=_FAST_RETRY, timeout=10.0)
         data["botChatId"] = str(chat_id)
         data["notifyChannel"] = "bot_dm"
+        if bot_username:
+            data["botUsername"] = bot_username
         if was_pending:
             data["status"] = "active"
             data.pop("expiresAt", None)

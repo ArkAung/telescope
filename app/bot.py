@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -130,33 +131,45 @@ class BotReply:
     reply_markup: dict[str, Any] | None = None
 
 
+def _normalize_bot_username(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{3,64}", cleaned):
+        return cleaned
+    return None
+
+
 def format_match_dm(
     entry: dict[str, Any],
     source_label: str,
     app_name: str = "Telescope",
     locale: str = "en",
+    bot_username: str | None = None,
 ) -> str:
     """Format a concise direct-message notification for a matched entry."""
     name = entry.get("raw_name") or entry.get("normalized_name") or "Unknown"
+    handle = _normalize_bot_username(bot_username)
+    mention = f"@{handle} " if handle else ""
     if locale == "my":
         identifier = entry.get("masked_identifier") or "မပါဝင်ပါ"
         list_date = entry.get("list_date") or "မူရင်းပို့စ်တွင် ကြည့်ပါ"
         list_label = _LIST_TYPE_LABELS_MY.get(entry.get("list_type", ""), "ထုတ်ပြန်ထားသော စာရင်း")
         lines = [
-            f"စာရင်းထဲမှာ တွေ့ရှိပါပြီ! 🎉 ({app_name})",
+            f"🎉🎉🎉 {mention}စာရင်းထဲမှာ တွေ့ရှိပါပြီ! 🎉🎉🎉",
             "",
-            f"အမည်: {name}",
-            f"နံပါတ် (အတို): {identifier}",
-            f"စာရင်းအမျိုးအစား: {list_label}",
+            f"🎊 အမည်: {name}",
+            f"🆔 နံပါတ် (အတို): {identifier}",
+            f"📋 စာရင်းအမျိုးအစား: {list_label}",
         ]
         if entry.get("from_category") and entry.get("to_category"):
-            lines.append(f"အမျိုးအစားပြောင်းလဲမှု: {entry['from_category']} → {entry['to_category']}")
-        lines.append(f"ရက်စွဲ: {list_date}")
+            lines.append(f"🔄 အမျိုးအစားပြောင်းလဲမှု: {entry['from_category']} → {entry['to_category']}")
+        lines.append(f"📅 ရက်စွဲ: {list_date}")
         if entry.get("source_url"):
-            lines.append(f"မူရင်းပို့စ်: {entry['source_url']}")
+            lines.append(f"🔗 မူရင်းပို့စ်: {entry['source_url']}")
         lines.extend([
             "",
-            "မူရင်းဓာတ်ပုံကို ဖွင့်ပြီး ထပ်မံတိုက်ဆိုင်စစ်ဆေးပေးပါ။",
+            f"🎉 မူရင်းဓာတ်ပုံကို ဖွင့်ပြီး ထပ်မံတိုက်ဆိုင်စစ်ဆေးပေးပါ။ ({app_name})",
             "နောက်ထပ်သတိပေးချက်များ ရပ်ချင်ရင် 「🛑 ရပ်တန့်ရန်」 ကိုနှိပ်နိုင်ပါတယ်။",
         ])
         return "\n".join(lines)
@@ -165,20 +178,20 @@ def format_match_dm(
     list_date = entry.get("list_date") or "See source post"
     list_label = LIST_TYPE_LABELS.get(entry.get("list_type", ""), "Published List")
     lines = [
-        f"Match found on {source_label}!",
+        f"🎉🎉🎉 {mention}Match found on {source_label}! 🎉🎉🎉",
         "",
-        f"Name: {name}",
-        f"ID (masked): {identifier}",
-        f"List: {list_label}",
+        f"🎊 Name: {name}",
+        f"🆔 ID (masked): {identifier}",
+        f"📋 List: {list_label}",
     ]
     if entry.get("from_category") and entry.get("to_category"):
-        lines.append(f"Category: {entry['from_category']} -> {entry['to_category']}")
-    lines.append(f"Date: {list_date}")
+        lines.append(f"🔄 Category: {entry['from_category']} -> {entry['to_category']}")
+    lines.append(f"📅 Date: {list_date}")
     if entry.get("source_url"):
-        lines.append(f"Source: {entry['source_url']}")
+        lines.append(f"🔗 Source: {entry['source_url']}")
     lines.extend([
         "",
-        "Please double-check the original published image.",
+        "🎉 Please double-check the original published image.",
         "Tap Stop Alerts anytime to pause future alerts.",
     ])
     return "\n".join(lines)
@@ -369,6 +382,7 @@ async def _create_watch_reply(
     chat_id: str,
     raw_name: str,
     masked_id: str | None,
+    bot_username: str | None = None,
 ) -> str:
     locale = settings.app_locale
     b = _btns(locale)
@@ -405,6 +419,7 @@ async def _create_watch_reply(
         email="",
         notify_channel="bot_dm",
         bot_chat_id=chat_id,
+        bot_username=bot_username,
         notify_once=True,
     )
     from app.pipeline import match_and_notify_for_entries
@@ -470,9 +485,15 @@ def _stop_alerts_reply(db: Any, chat_id: str, locale: str = "en") -> str:
     return f"Stopped {count} active alert(s)."
 
 
-async def _handle_link(settings: Settings, db: Any, chat_id: str, code: str) -> str:
+async def _handle_link(
+    settings: Settings,
+    db: Any,
+    chat_id: str,
+    code: str,
+    bot_username: str | None = None,
+) -> str:
     locale = settings.app_locale
-    linked = db.link_bot_chat(code.strip(), chat_id)
+    linked = db.link_bot_chat(code.strip(), chat_id, bot_username=bot_username)
     if not linked:
         if locale == "my":
             return "ဒီချိတ်ဆက်ကုဒ်ကို ရှာမတွေ့ပါ (သို့) ပယ်ဖျက်ပြီးသား ဖြစ်နေပါတယ်။"
@@ -756,6 +777,8 @@ async def handle_bot_update_rich(
         return None
 
     chat_id = str(chat_id_raw)
+    sender = message.get("from") or {}
+    bot_username = _normalize_bot_username(sender.get("username") or chat.get("username"))
     locale = settings.app_locale
     app_name = settings.app_name
     menu = main_menu_markup(locale)
@@ -825,7 +848,11 @@ async def handle_bot_update_rich(
             if args:
                 if not _allow_link():
                     return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-                return BotReply(chat_id, await _handle_link(settings, db, chat_id, args), menu)
+                return BotReply(
+                    chat_id,
+                    await _handle_link(settings, db, chat_id, args, bot_username=bot_username),
+                    menu,
+                )
             return BotReply(chat_id, _help_text(settings.source_label, app_name, locale), menu)
 
         if cmd == "/help":
@@ -837,7 +864,11 @@ async def handle_bot_update_rich(
                 return BotReply(chat_id, msg, menu)
             if not _allow_link():
                 return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-            return BotReply(chat_id, await _handle_link(settings, db, chat_id, args), menu)
+            return BotReply(
+                chat_id,
+                await _handle_link(settings, db, chat_id, args, bot_username=bot_username),
+                menu,
+            )
 
         if cmd == "/watch":
             if not args:
@@ -848,7 +879,9 @@ async def handle_bot_update_rich(
                 return BotReply(chat_id, _prompt_short_name(locale), menu)
             if not _allow_watch():
                 return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-            reply_text = await _create_watch_reply(settings, db, chat_id, raw_name, masked_id)
+            reply_text = await _create_watch_reply(
+                settings, db, chat_id, raw_name, masked_id, bot_username=bot_username
+            )
             return BotReply(chat_id, reply_text, menu)
 
         if cmd == "/search":
@@ -887,7 +920,9 @@ async def handle_bot_update_rich(
                 db.clear_bot_session(chat_id)
                 if not _allow_watch():
                     return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-                reply_text = await _create_watch_reply(settings, db, chat_id, clean_name, masked_id)
+                reply_text = await _create_watch_reply(
+                    settings, db, chat_id, clean_name, masked_id, bot_username=bot_username
+                )
                 return BotReply(chat_id, reply_text, menu)
 
             db.set_bot_session(chat_id, "awaiting_watch_id", pending_name=clean_name)
@@ -907,7 +942,9 @@ async def handle_bot_update_rich(
                 db.clear_bot_session(chat_id)
                 if not _allow_watch():
                     return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-                reply_text = await _create_watch_reply(settings, db, chat_id, pending_name, None)
+                reply_text = await _create_watch_reply(
+                    settings, db, chat_id, pending_name, None, bot_username=bot_username
+                )
                 return BotReply(chat_id, reply_text, menu)
 
             masked_id = normalize_identifier(text)
@@ -917,7 +954,9 @@ async def handle_bot_update_rich(
             db.clear_bot_session(chat_id)
             if not _allow_watch():
                 return BotReply(chat_id, _action_rate_limit_text(locale), menu)
-            reply_text = await _create_watch_reply(settings, db, chat_id, pending_name, masked_id)
+            reply_text = await _create_watch_reply(
+                settings, db, chat_id, pending_name, masked_id, bot_username=bot_username
+            )
             return BotReply(chat_id, reply_text, menu)
 
     # 5. Plain text outside any active flow -> show friendly button menu

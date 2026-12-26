@@ -572,3 +572,30 @@ def test_delete_post_prunes_notifications_cache_and_meta() -> None:
     assert stats["posts_count"] == 1
     assert stats["entries_count"] == 1
 
+
+def test_subscription_bot_username_persisted() -> None:
+    store: dict[str, dict[str, dict[str, Any]]] = {}
+    db, _ = _make_db(store)
+
+    created = db.create_subscription(
+        name="ALEX MORGAN",
+        normalized_name="ALEX MORGAN",
+        masked_identifier="AB12**56",
+        notify_channel="bot_dm",
+        bot_chat_id="1001",
+        bot_username="alex_dev",
+    )
+    assert created["bot_username"] == "alex_dev"
+    assert store["subscriptions"][created["id"]]["botUsername"] == "alex_dev"
+
+    pending = db.create_subscription(
+        name="JORDAN LEE",
+        normalized_name="JORDAN LEE",
+        masked_identifier=None,
+        notify_channel="bot_dm",
+    )
+    assert pending["bot_username"] is None
+    linked = db.link_bot_chat(pending["bot_link_token"], "1002", bot_username="jordan_dev")
+    assert linked is not None
+    assert linked["bot_username"] == "jordan_dev"
+    assert store["subscriptions"][pending["id"]]["botUsername"] == "jordan_dev"

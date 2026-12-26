@@ -127,6 +127,7 @@ async def send_match_notification(
             settings.source_label,
             app_name=settings.app_name,
             locale=settings.app_locale,
+            bot_username=subscription.get("bot_username"),
         )
         res = await send_bot_dm(settings, subscription.get("bot_chat_id"), dm_text)
         return SendResult(status=res.status, error_message=res.error_message, dm_text=dm_text)

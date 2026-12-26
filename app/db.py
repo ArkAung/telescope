@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     notify_channel TEXT NOT NULL DEFAULT 'bot_dm',
     email TEXT DEFAULT '',
     bot_chat_id TEXT,
+    bot_username TEXT,
     bot_link_token TEXT UNIQUE,
     notify_once INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active',
@@ -146,6 +147,8 @@ class Database:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN notify_channel TEXT NOT NULL DEFAULT 'email'")
             if "bot_chat_id" not in cols:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_chat_id TEXT")
+            if "bot_username" not in cols:
+                conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_username TEXT")
             if "bot_link_token" not in cols:
                 conn.execute("ALTER TABLE subscriptions ADD COLUMN bot_link_token TEXT")
             img_cols = {r["name"] for r in conn.execute("PRAGMA table_info(post_images)").fetchall()}
@@ -442,6 +445,7 @@ class Database:
         email: str = "",
         notify_channel: str = "bot_dm",
         bot_chat_id: str | None = None,
+        bot_username: str | None = None,
         notify_once: bool = True,
     ) -> dict[str, Any]:
         unsub_token = secrets.token_urlsafe(24)
@@ -453,9 +457,9 @@ class Database:
                 """
                 INSERT INTO subscriptions (
                     name, normalized_name, masked_identifier, notify_channel, email,
-                    bot_chat_id, bot_link_token, notify_once, status, unsubscribe_token, created_at
+                    bot_chat_id, bot_username, bot_link_token, notify_once, status, unsubscribe_token, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name.strip(),
@@ -464,6 +468,7 @@ class Database:
                     notify_channel,
                     (email or "").strip().lower(),
                     str(bot_chat_id) if bot_chat_id is not None else None,
+                    bot_username or None,
                     link_token,
                     1 if notify_once else 0,
                     initial_status,
@@ -474,7 +479,12 @@ class Database:
             row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
 
-    def link_bot_chat(self, link_token: str, chat_id: str) -> dict[str, Any] | None:
+    def link_bot_chat(
+        self,
+        link_token: str,
+        chat_id: str,
+        bot_username: str | None = None,
+    ) -> dict[str, Any] | None:
         code = (link_token or "").strip().upper()
         if not code:
             return None
@@ -489,11 +499,12 @@ class Database:
                 """
                 UPDATE subscriptions
                 SET bot_chat_id = ?,
+                    bot_username = COALESCE(?, bot_username),
                     notify_channel = 'bot_dm',
                     status = CASE WHEN status = 'pending_link' THEN 'active' ELSE status END
                 WHERE id = ?
                 """,
-                (str(chat_id), row["id"]),
+                (str(chat_id), bot_username or None, row["id"]),
             )
             updated = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (row["id"],)).fetchone()
             return dict(updated)

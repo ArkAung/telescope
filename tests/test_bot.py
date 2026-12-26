@@ -452,3 +452,71 @@ async def test_bot_search_min_length_and_action_rate_limits(tmp_path: Path) -> N
     )
     assert blocked_watch is not None and "reached the limit" in blocked_watch.text.lower()
 
+
+async def test_match_dm_username_tag_and_emojis(tmp_path: Path) -> None:
+    settings, db = _setup(tmp_path)
+    entry = db.list_entries()[0]
+
+    # English locale with and without username
+    dm_en_tag = format_match_dm(entry, "Sample Feed", bot_username="alex_dev")
+    first_en = dm_en_tag.splitlines()[0]
+    assert "🎉🎉🎉" in first_en and "@alex_dev" in first_en
+    dm_en_plain = format_match_dm(entry, "Sample Feed", bot_username=None)
+    assert "🎉🎉🎉" in dm_en_plain.splitlines()[0]
+    assert "@" not in dm_en_plain.splitlines()[0]
+
+    # Invalid username is safely ignored
+    dm_invalid = format_match_dm(entry, "Sample Feed", bot_username="bad user!@#")
+    assert "@" not in dm_invalid.splitlines()[0]
+
+    # Localized (my) locale with username
+    dm_my_tag = format_match_dm(entry, "Published Lists", app_name="Wait & Watch", locale="my", bot_username="@alex_dev")
+    first_my = dm_my_tag.splitlines()[0]
+    assert "🎉🎉🎉" in first_my and "@alex_dev" in first_my
+    assert "🎊" in dm_my_tag and "🆔" in dm_my_tag and "📅" in dm_my_tag
+
+    # /watch captures message.from.username and tags immediate match DM
+    res_watch = await handle_bot_update_rich(
+        settings,
+        db,
+        {
+            "message": {
+                "chat": {"id": 8801},
+                "from": {"id": 8801, "username": "watcher_one"},
+                "text": "/watch ALEX MORGAN AB1256",
+            }
+        },
+    )
+    assert res_watch is not None
+    assert "@watcher_one" in res_watch.text and "🎉🎉🎉" in res_watch.text
+    with db.connect() as conn:
+        saved_user = conn.execute(
+            "SELECT bot_username FROM subscriptions WHERE bot_chat_id = ?", ("8801",)
+        ).fetchone()[0]
+    assert saved_user == "watcher_one"
+
+    # /link captures message.from.username and tags immediate match DM
+    sub = db.create_subscription(
+        name="ALEX MORGAN",
+        normalized_name="ALEX MORGAN",
+        masked_identifier="AB12**56",
+        notify_channel="bot_dm",
+    )
+    res_link = await handle_bot_update_rich(
+        settings,
+        db,
+        {
+            "message": {
+                "chat": {"id": 8802},
+                "from": {"id": 8802, "username": "linker_two"},
+                "text": f"/link {sub['bot_link_token']}",
+            }
+        },
+    )
+    assert res_link is not None
+    assert "@linker_two" in res_link.text and "🎉🎉🎉" in res_link.text
+    with db.connect() as conn:
+        linked_user = conn.execute(
+            "SELECT bot_username FROM subscriptions WHERE bot_chat_id = ?", ("8802",)
+        ).fetchone()[0]
+    assert linked_user == "linker_two"
