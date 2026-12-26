@@ -580,6 +580,7 @@ async def extract_with_gemini(
     api_key: str,
     model: str = "gemini-3.1-flash-lite",
     mime_type: str = "image/jpeg",
+    caption_context: str = "",
 ) -> OcrPageResult:
     """Optional Gemini Vision API OCR backend for unusual layouts and PDF documents."""
     b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -588,7 +589,7 @@ async def extract_with_gemini(
         "Determine if it is a formal PUBLISHED NAME LIST (a table or numbered list of people approved for an "
         "appointment, renewal, or service).\n"
         "IMPORTANT: Return doc_type='non_list' and entries=[] for ALL of the following:\n"
-        "- Lost-and-found item photos (bags, envelopes, cash, cards)\n"
+        "- Lost-and-found or unclaimed-property notices and item lists (even if they list people's names)\n"
         "- Event invitations, flyers, posters, infographics\n"
         "- Official policy letters, notices, instructions, or cover pages with no list of people\n"
         "- Chat or social-media screenshots and scam warnings (even if a person's name appears in the screenshot)\n\n"
@@ -598,6 +599,13 @@ async def extract_with_gemini(
         '"entries": [{"row_number": 1, "name": "FULL NAME", "identifier": "AB12**56 or full or null", '
         '"from_category": "AA or null", "to_category": "BB or null"}]}'
     )
+    cap_clean = (caption_context or "").strip()[:400]
+    if cap_clean:
+        prompt += (
+            "\n\nPost caption context (use this to judge whether the post is a lost-and-found/"
+            "unclaimed-items list or other non-target notice; if so, return doc_type='non_list' and entries=[]): "
+            f"{cap_clean}"
+        )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {"x-goog-api-key": api_key}
     payload = {
@@ -685,6 +693,7 @@ async def extract_entries_from_image(
     image_index: int = 0,
     total_images: int = 1,
     mime_type: str = "image/jpeg",
+    caption_context: str = "",
 ) -> OcrPageResult:
     """Dispatch OCR extraction to the configured provider (rapidocr, gemini, or hybrid)."""
     if mime_type == "application/pdf":
@@ -695,6 +704,7 @@ async def extract_entries_from_image(
             api_key=gemini_api_key,
             model=gemini_model,
             mime_type="application/pdf",
+            caption_context=caption_context,
         )
     if provider == "gemini" and gemini_api_key:
         try:
@@ -703,6 +713,7 @@ async def extract_entries_from_image(
                 api_key=gemini_api_key,
                 model=gemini_model,
                 mime_type=mime_type,
+                caption_context=caption_context,
             )
         except Exception as exc:
             logger.warning("Gemini OCR failed, falling back to RapidOCR: %s", exc)
@@ -716,6 +727,7 @@ async def extract_entries_from_image(
                     api_key=gemini_api_key,
                     model=gemini_model,
                     mime_type=mime_type,
+                    caption_context=caption_context,
                 )
             except Exception as exc:
                 logger.warning("Hybrid Gemini fallback failed, keeping RapidOCR result: %s", exc)

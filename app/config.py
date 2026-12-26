@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     source_label: str = "Document Feed"
     scan_interval_hours: int = 48
     initial_scrape_pages: int = 2
+    exclude_caption_patterns: str = ""
 
     # Storage
     storage_backend: Literal["auto", "sqlite", "firestore"] = "auto"

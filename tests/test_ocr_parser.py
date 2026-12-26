@@ -265,7 +265,7 @@ async def test_extract_entries_hybrid_mode_and_fallback(monkeypatch) -> None:
 
     gemini_calls = 0
 
-    async def _fake_gemini(image_bytes, api_key, model="gemini-3.1-flash-lite", mime_type="image/jpeg"):
+    async def _fake_gemini(image_bytes, api_key, model="gemini-3.1-flash-lite", mime_type="image/jpeg", caption_context=""):
         nonlocal gemini_calls
         gemini_calls += 1
         return ocr.OcrPageResult(
@@ -315,4 +315,60 @@ async def test_extract_entries_hybrid_mode_and_fallback(monkeypatch) -> None:
     )
     assert res_fallback.ocr_engine == "rapidocr"
     assert len(res_fallback.entries) == 3
+
+
+async def test_extract_with_gemini_includes_caption_context(monkeypatch) -> None:
+    import json
+
+    import httpx
+
+    from app.ocr import extract_with_gemini
+
+    captured_prompt = ""
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps({
+                                        "doc_type": "non_list",
+                                        "list_date": None,
+                                        "entries": [],
+                                    })
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    async def _fake_post(self, url, headers=None, json=None, **kwargs):
+        nonlocal captured_prompt
+        captured_prompt = json["contents"][0]["parts"][0]["text"]
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+    res = await extract_with_gemini(
+        b"fake",
+        api_key="k",
+        model="gemini-3.1-flash-lite",
+        caption_context="Unclaimed lost and found items notice",
+    )
+    assert res.doc_type == "non_list"
+    assert res.entries == []
+    assert "Unclaimed lost and found items notice" in captured_prompt
+    assert "unclaimed-property" in captured_prompt
+
 

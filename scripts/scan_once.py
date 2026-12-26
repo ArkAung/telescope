@@ -27,7 +27,7 @@ from app.ocr import (
     should_use_gemini_fallback,
 )
 from app.pipeline import run_scan
-from app.scraper import download_image, fetch_recent_posts
+from app.scraper import download_image, fetch_recent_posts, is_excluded_by_caption
 
 _MEDIA_DOC_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".pdf")
 
@@ -201,10 +201,20 @@ async def _scan_and_ingest(
                 batch_payload: list[dict[str, Any]] = []
                 batch_skipped_hashes = 0
                 batch_errors = 0
+                excluded_post_ids = {
+                    p.post_id
+                    for p in batch_posts
+                    if is_excluded_by_caption(p.caption, p.context_caption, settings.exclude_caption_patterns)
+                }
+                caption_by_post = {p.post_id: (p.caption or p.context_caption or "") for p in batch_posts}
+                for ep_id in sorted(excluded_post_ids):
+                    print(f"  [EXCLUDED] post={ep_id} matched exclude_caption_patterns", flush=True)
 
                 # Download all images in this batch concurrently
                 download_tasks: list[tuple[int, int, str, str, asyncio.Task[tuple[bytes | None, str | None]]]] = []
                 for p in batch_posts:
+                    if p.post_id in excluded_post_ids:
+                        continue
                     for idx, img_url in enumerate(p.photo_urls):
                         msg_url = (
                             p.photo_message_urls[idx]
@@ -226,6 +236,8 @@ async def _scan_and_ingest(
                 batch_seen_hashes: set[str] = set()
 
                 for p in batch_posts:
+                    if p.post_id in excluded_post_ids:
+                        continue
                     total_imgs = len(p.photo_urls)
                     for idx in range(total_imgs):
                         img_url, msg_url, img_bytes, err = downloaded[(p.post_id, idx)]
@@ -291,6 +303,7 @@ async def _scan_and_ingest(
                                             job[6],
                                             api_key=settings.gemini_api_key,
                                             model=settings.gemini_model,
+                                            caption_context=caption_by_post.get(job[0], ""),
                                         )
                                         ocr_results[job_i] = {
                                             "doc_type": g_res.doc_type,
@@ -317,6 +330,7 @@ async def _scan_and_ingest(
                                     provider="gemini",
                                     gemini_api_key=settings.gemini_api_key,
                                     gemini_model=settings.gemini_model,
+                                    caption_context=caption_by_post.get(job[0], ""),
                                 )
                                 ocr_results.append({
                                     "doc_type": res.doc_type,
@@ -347,8 +361,14 @@ async def _scan_and_ingest(
                         })
 
                 for p in batch_posts:
-                    images_out = sorted(post_image_records[p.post_id], key=lambda item: item["image_index"])
-                    if not p.photo_urls:
+                    images_out = (
+                        []
+                        if p.post_id in excluded_post_ids
+                        else sorted(post_image_records[p.post_id], key=lambda item: item["image_index"])
+                    )
+                    if p.post_id in excluded_post_ids:
+                        status = "skipped_excluded"
+                    elif not p.photo_urls:
                         status = "skipped_docs_only" if p.document_titles else "no_media"
                     else:
                         status = "processed" if post_ok[p.post_id] else "error"
@@ -410,7 +430,7 @@ async def _scan_and_ingest(
                                 flush=True,
                             )
                     for p in batch_posts:
-                        if p.photo_urls:
+                        if p.photo_urls or p.post_id in excluded_post_ids:
                             continue
                         media_docs = find_media_document_titles(p.document_titles)
                         if not media_docs:

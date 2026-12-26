@@ -66,6 +66,7 @@ Configure these repository secrets in GitHub Actions:
 - `GEMINI_API_KEY` (optional, enables `hybrid` or `gemini` OCR)
 - `GEMINI_MODEL` (optional, defaults to `gemini-3.1-flash-lite`)
 - `ADMIN_CHAT_ID` (optional, sends alerts when a post only has `.jpg`/`.pdf` document attachments)
+- `EXCLUDE_CAPTION_PATTERNS` (optional, comma-separated caption substrings to skip before OCR)
 
 ## Development
 

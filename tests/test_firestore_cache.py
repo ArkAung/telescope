@@ -254,6 +254,12 @@ def test_stats_and_ingest_state_use_meta_docs_across_cold_starts() -> None:
     assert state["processed_image_hashes"] == ["sha1"]
     assert client2.collection("posts").stream_calls == 0
 
+    db2.save_post_bundle(
+        {"post_id": 102, "source_name": "sample", "source_url": "https://example.com/102", "status": "skipped_excluded"},
+        images=[],
+    )
+    assert 102 in db2.get_ingest_state()["processed_post_ids"]
+
 
 def test_save_post_bundle_updates_search_index_on_warm_and_cold_instances() -> None:
     store: dict[str, dict[str, dict[str, Any]]] = {}

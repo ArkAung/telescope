@@ -159,7 +159,7 @@ class Database:
     def get_processed_post_ids(self) -> set[int]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM posts WHERE status IN ('processed', 'skipped_docs_only', 'no_media')"
+                "SELECT id FROM posts WHERE status IN ('processed', 'skipped_docs_only', 'no_media', 'skipped_excluded')"
             ).fetchall()
             return {int(r["id"]) for r in rows}
 
@@ -173,7 +173,8 @@ class Database:
     def get_ingest_state(self) -> dict[str, Any]:
         with self.connect() as conn:
             post_rows = conn.execute(
-                "SELECT id FROM posts WHERE status IN ('processed', 'skipped_docs_only', 'no_media') ORDER BY id ASC"
+                "SELECT id FROM posts WHERE status IN "
+                "('processed', 'skipped_docs_only', 'no_media', 'skipped_excluded') ORDER BY id ASC"
             ).fetchall()
             processed_ids = [int(r["id"]) for r in post_rows]
             hash_rows = conn.execute(

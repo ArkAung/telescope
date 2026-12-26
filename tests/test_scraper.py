@@ -150,3 +150,14 @@ def test_find_media_document_titles() -> None:
         "notice.pdf",
     ]
 
+
+def test_is_excluded_by_caption() -> None:
+    from app.scraper import is_excluded_by_caption
+
+    assert is_excluded_by_caption("Unclaimed items list", "", "lost and found, unclaimed") is True
+    assert is_excluded_by_caption("", "Context: LOST AND FOUND notice", "lost and found") is True
+    assert is_excluded_by_caption("Approved schedule", "", "lost and found, unclaimed") is False
+    assert is_excluded_by_caption("Anything", "", "") is False
+    assert is_excluded_by_caption("Anything", "", " ,  , ") is False
+
+

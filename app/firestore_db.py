@@ -30,7 +30,7 @@ from app.utils import generate_bot_link_token, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-_COMPLETED_STATUSES = ("processed", "skipped_docs_only", "no_media")
+_COMPLETED_STATUSES = ("processed", "skipped_docs_only", "no_media", "skipped_excluded")
 _SEARCH_INDEX_VERSION = 1
 _SEARCH_INDEX_MAX_BYTES = 900_000  # Safety margin under Firestore's 1 MiB document limit
 _BOT_SESSION_CACHE_MAX = 2000

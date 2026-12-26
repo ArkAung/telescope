@@ -196,7 +196,7 @@ async def run_scan(
         logger.info("SOURCE_FEED_URL is not configured; skipping scan.")
         return ScanSummary(run_id=0, status="not_configured")
 
-    from app.scraper import download_image, fetch_recent_posts
+    from app.scraper import download_image, fetch_recent_posts, is_excluded_by_caption
 
     if _scan_lock.locked():
         logger.info("Scan already running; skipping overlapping trigger.")
@@ -223,6 +223,21 @@ async def run_scan(
             for post in posts:
                 posts_checked += 1
                 if not force_reprocess and post.post_id in processed_ids:
+                    continue
+
+                if is_excluded_by_caption(post.caption, post.context_caption, settings.exclude_caption_patterns):
+                    db.upsert_post(
+                        post_id=post.post_id,
+                        source_name=post.source_name,
+                        source_url=post.source_url,
+                        posted_at=post.posted_at,
+                        caption=post.caption,
+                        context_caption=post.context_caption,
+                        photo_count=len(post.photo_urls),
+                        doc_count=len(post.document_titles),
+                        status="skipped_excluded",
+                    )
+                    logger.info("Post %s/%d skipped (excluded caption pattern)", post.source_name, post.post_id)
                     continue
 
                 if not post.photo_urls:
@@ -285,6 +300,7 @@ async def run_scan(
                             img_bytes,
                             image_index=img_idx,
                             total_images=len(post.photo_urls),
+                            caption_context=post.caption or post.context_caption,
                         )
                         known_hashes.add(img_sha)
                         stored = db.replace_post_image_entries(
@@ -376,6 +392,7 @@ async def _run_ocr_async(
     *,
     image_index: int = 0,
     total_images: int = 1,
+    caption_context: str = "",
 ):
     from app.ocr import extract_entries_from_image, extract_with_rapidocr
 
@@ -388,6 +405,7 @@ async def _run_ocr_async(
             gemini_model=settings.gemini_model,
             image_index=image_index,
             total_images=total_images,
+            caption_context=caption_context,
         )
     if provider == "hybrid":
         try:
@@ -398,6 +416,7 @@ async def _run_ocr_async(
                 gemini_model=settings.gemini_model,
                 image_index=image_index,
                 total_images=total_images,
+                caption_context=caption_context,
             )
         except ImportError:
             return await extract_entries_from_image(
@@ -407,6 +426,7 @@ async def _run_ocr_async(
                 gemini_model=settings.gemini_model,
                 image_index=image_index,
                 total_images=total_images,
+                caption_context=caption_context,
             )
     try:
         return await asyncio.to_thread(extract_with_rapidocr, img_bytes)

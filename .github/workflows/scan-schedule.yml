@@ -58,6 +58,7 @@ jobs:
           OCR_PROVIDER: ${{ secrets.OCR_PROVIDER || 'hybrid' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.1-flash-lite' }}
+          EXCLUDE_CAPTION_PATTERNS: ${{ secrets.EXCLUDE_CAPTION_PATTERNS }}
         run: |
           if [ -z "$TELESCOPE_URL" ] || [ -z "$SOURCE_FEED_URL" ]; then
             echo "TELESCOPE_URL or SOURCE_FEED_URL secret is not configured; skipping scheduled scan."

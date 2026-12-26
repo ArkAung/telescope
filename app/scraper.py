@@ -144,6 +144,15 @@ def link_context_captions(posts: list[ScrapedPost], max_gap_seconds: int = 300) 
     return ordered
 
 
+def is_excluded_by_caption(caption: str, context_caption: str, patterns: str) -> bool:
+    """Return True if any comma-separated pattern matches the post caption (case-insensitive)."""
+    tokens = [p.strip().lower() for p in (patterns or "").split(",") if p.strip()]
+    if not tokens:
+        return False
+    haystack = f"{caption or ''}\n{context_caption or ''}".lower()
+    return any(tok in haystack for tok in tokens)
+
+
 async def fetch_recent_posts(
     feed_url: str,
     max_pages: int = 2,
