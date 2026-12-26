@@ -461,6 +461,12 @@ async def test_match_dm_username_tag_and_emojis(tmp_path: Path) -> None:
     dm_en_tag = format_match_dm(entry, "Sample Feed", bot_username="alex_dev")
     first_en = dm_en_tag.splitlines()[0]
     assert "🎉🎉🎉" in first_en and "@alex_dev" in first_en
+    assert "automatically completed" in dm_en_tag
+    assert "Watch a Name" in dm_en_tag
+    assert "Stop Alerts" not in dm_en_tag
+    dm_en_repeat = format_match_dm(entry, "Sample Feed", bot_username="alex_dev", notify_once=False)
+    assert "Stop Alerts" in dm_en_repeat
+    assert "automatically completed" not in dm_en_repeat
     dm_en_plain = format_match_dm(entry, "Sample Feed", bot_username=None)
     assert "🎉🎉🎉" in dm_en_plain.splitlines()[0]
     assert "@" not in dm_en_plain.splitlines()[0]
@@ -474,6 +480,12 @@ async def test_match_dm_username_tag_and_emojis(tmp_path: Path) -> None:
     first_my = dm_my_tag.splitlines()[0]
     assert "🎉🎉🎉" in first_my and "@alex_dev" in first_my
     assert "🎊" in dm_my_tag and "🆔" in dm_my_tag and "📅" in dm_my_tag
+    assert "🔔 စောင့်ကြည့်ရန်" in dm_my_tag
+    assert "🛑 ရပ်တန့်ရန်" not in dm_my_tag
+    dm_my_repeat = format_match_dm(
+        entry, "Published Lists", app_name="Wait & Watch", locale="my", notify_once=False
+    )
+    assert "🛑 ရပ်တန့်ရန်" in dm_my_repeat
 
     # /watch captures message.from.username and tags immediate match DM
     res_watch = await handle_bot_update_rich(

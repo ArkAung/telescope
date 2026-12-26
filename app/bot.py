@@ -146,6 +146,7 @@ def format_match_dm(
     app_name: str = "Telescope",
     locale: str = "en",
     bot_username: str | None = None,
+    notify_once: bool = True,
 ) -> str:
     """Format a concise direct-message notification for a matched entry."""
     name = entry.get("raw_name") or entry.get("normalized_name") or "Unknown"
@@ -155,6 +156,13 @@ def format_match_dm(
         identifier = entry.get("masked_identifier") or "မပါဝင်ပါ"
         list_date = entry.get("list_date") or "မူရင်းပို့စ်တွင် ကြည့်ပါ"
         list_label = _LIST_TYPE_LABELS_MY.get(entry.get("list_type", ""), "ထုတ်ပြန်ထားသော စာရင်း")
+        footer_line = (
+            "ဒီအမည်အတွက် သတိပေးချက်ကို အလိုအလျောက် ပိတ်ပြီးပါပြီ။ "
+            "အမည်တူလူလွဲဖြစ်နေရင် (သို့) နောက်ထပ်အမည် စောင့်ကြည့်ချင်ရင် "
+            "「🔔 စောင့်ကြည့်ရန်」 ကိုနှိပ်ပြီး ပြန်ထည့်နိုင်ပါတယ်။"
+            if notify_once
+            else "နောက်ထပ်သတိပေးချက်များ ရပ်ချင်ရင် 「🛑 ရပ်တန့်ရန်」 ကိုနှိပ်နိုင်ပါတယ်။"
+        )
         lines = [
             f"🎉🎉🎉 {mention}စာရင်းထဲမှာ တွေ့ရှိပါပြီ! 🎉🎉🎉",
             "",
@@ -170,13 +178,18 @@ def format_match_dm(
         lines.extend([
             "",
             f"🎉 မူရင်းဓာတ်ပုံကို ဖွင့်ပြီး ထပ်မံတိုက်ဆိုင်စစ်ဆေးပေးပါ။ ({app_name})",
-            "နောက်ထပ်သတိပေးချက်များ ရပ်ချင်ရင် 「🛑 ရပ်တန့်ရန်」 ကိုနှိပ်နိုင်ပါတယ်။",
+            footer_line,
         ])
         return "\n".join(lines)
 
     identifier = entry.get("masked_identifier") or "Not listed"
     list_date = entry.get("list_date") or "See source post"
     list_label = LIST_TYPE_LABELS.get(entry.get("list_type", ""), "Published List")
+    footer_line = (
+        "This alert has been automatically completed. Tap Watch a Name if this was someone else with the same name or you want to watch another name."
+        if notify_once
+        else "Tap Stop Alerts anytime to pause future alerts."
+    )
     lines = [
         f"🎉🎉🎉 {mention}Match found on {source_label}! 🎉🎉🎉",
         "",
@@ -192,7 +205,7 @@ def format_match_dm(
     lines.extend([
         "",
         "🎉 Please double-check the original published image.",
-        "Tap Stop Alerts anytime to pause future alerts.",
+        footer_line,
     ])
     return "\n".join(lines)
 
