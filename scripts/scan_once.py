@@ -580,6 +580,14 @@ async def _run_smoke_test(
     }
 
 
+def _write_summary_file(path_str: str | None, data: dict[str, Any]) -> None:
+    if not path_str:
+        return
+    out_path = Path(path_str)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 async def _main() -> None:
     parser = argparse.ArgumentParser(description="Run a single web-feed scan cycle or historical backfill")
     parser.add_argument("--feed-url", default=None, help="Override SOURCE_FEED_URL for this run")
@@ -600,6 +608,7 @@ async def _main() -> None:
     parser.add_argument("--smoke-test-name", default=None, help="Run a self-cleaning synthetic alert smoke test for this name")
     parser.add_argument("--smoke-test-id", default=None, help="Optional masked identifier for --smoke-test-name")
     parser.add_argument("--smoke-test-post-id", type=int, default=999999, help="Synthetic post ID for smoke test")
+    parser.add_argument("--summary-file", default=None, help="Optional path to write the JSON run summary")
     args = parser.parse_args()
 
     pages = 200 if args.all else args.pages
@@ -614,6 +623,7 @@ async def _main() -> None:
             smoke_id=args.smoke_test_id,
             post_id=args.smoke_test_post_id,
         )
+        _write_summary_file(args.summary_file, res)
         print(json.dumps(res, indent=2), flush=True)
         return
 
@@ -632,6 +642,7 @@ async def _main() -> None:
             force=args.force,
             provider_override=args.provider,
         )
+        _write_summary_file(args.summary_file, res)
         print(json.dumps(res, indent=2), flush=True)
         return
 

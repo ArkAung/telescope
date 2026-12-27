@@ -59,10 +59,12 @@ jobs:
         run: uv run python scripts/setup_bot_webhook.py
 
       - name: Run OCR scan and ingest into Telescope
+        id: scan
         env:
           EVENT_NAME: ${{ github.event_name }}
           SMOKE_TEST_NAME: ${{ inputs.smoke_test_name }}
           SMOKE_TEST_ID: ${{ inputs.smoke_test_id }}
+          SCAN_SUMMARY_FILE: ${{ runner.temp }}/scan-summary.json
           TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
           SOURCE_FEED_URL: ${{ secrets.SOURCE_FEED_URL }}
           ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
@@ -80,9 +82,9 @@ jobs:
               exit 1
             fi
             if [ -n "$SMOKE_TEST_ID" ]; then
-              uv run python scripts/scan_once.py --ingest-url "$TELESCOPE_URL" --smoke-test-name "$SMOKE_TEST_NAME" --smoke-test-id "$SMOKE_TEST_ID"
+              uv run python scripts/scan_once.py --ingest-url "$TELESCOPE_URL" --smoke-test-name "$SMOKE_TEST_NAME" --smoke-test-id "$SMOKE_TEST_ID" --summary-file "$SCAN_SUMMARY_FILE"
             else
-              uv run python scripts/scan_once.py --ingest-url "$TELESCOPE_URL" --smoke-test-name "$SMOKE_TEST_NAME"
+              uv run python scripts/scan_once.py --ingest-url "$TELESCOPE_URL" --smoke-test-name "$SMOKE_TEST_NAME" --summary-file "$SCAN_SUMMARY_FILE"
             fi
             exit 0
           fi
@@ -90,4 +92,17 @@ jobs:
             echo "TELESCOPE_URL or SOURCE_FEED_URL secret is not configured; skipping scheduled scan."
             exit 0
           fi
-          uv run python scripts/scan_once.py --pages 2 --ingest-url "$TELESCOPE_URL"
+          uv run python scripts/scan_once.py --pages 2 --ingest-url "$TELESCOPE_URL" --summary-file "$SCAN_SUMMARY_FILE"
+
+      - name: Verify live health and send admin status report
+        if: always()
+        env:
+          TELESCOPE_URL: ${{ secrets.TELESCOPE_URL }}
+          BOT_API_BASE_URL: ${{ secrets.BOT_API_BASE_URL }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          ADMIN_NOTIFY_MODE: ${{ secrets.ADMIN_NOTIFY_MODE || 'always' }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SCAN_SUMMARY_FILE: ${{ runner.temp }}/scan-summary.json
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: uv run python scripts/check_health.py
