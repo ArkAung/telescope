@@ -14,6 +14,7 @@ COMMANDS_BY_LOCALE = {
         {"command": "watch", "description": "Watch a name (optional partial ID)"},
         {"command": "list", "description": "View your active alerts"},
         {"command": "stop", "description": "Pause all active alerts"},
+        {"command": "status", "description": "Show last check time and latest post link"},
         {"command": "help", "description": "Show alert instructions"},
     ],
     "my": [
@@ -22,6 +23,7 @@ COMMANDS_BY_LOCALE = {
         {"command": "watch", "description": "အမည်အသစ် စောင့်ကြည့်ရန်"},
         {"command": "list", "description": "ကျွန်ုပ်၏ စောင့်ကြည့်စာရင်း"},
         {"command": "stop", "description": "သတိပေးချက်များ ရပ်ရန်"},
+        {"command": "status", "description": "နောက်ဆုံးစစ်ဆေးချိန်နှင့် ပို့စ်လင့်ခ်"},
         {"command": "help", "description": "အသုံးပြုနည်းကြည့်ရန်"},
     ],
 }

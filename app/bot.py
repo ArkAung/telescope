@@ -6,7 +6,7 @@ import logging
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -259,6 +259,7 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
             f"• {b['watch']} — စာရင်းအသစ်ထွက်လာရင် ချက်ချင်းအကြောင်းကြားပေးဖို့ မှတ်ထားရန်",
             f"• {b['list']} — လက်ရှိစောင့်ကြည့်နေတဲ့ အမည်များကို ကြည့်ရန်",
             f"• {b['stop']} — သတိပေးချက်များ အားလုံးကို ရပ်ထားရန်",
+            "• /status — နောက်ဆုံး စစ်ဆေးချိန်နှင့် မူရင်းပို့စ်လင့်ခ် ကြည့်ရန်",
         ])
     return "\n".join([
         f"Welcome to {app_name} ({source_label})!",
@@ -268,6 +269,7 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
         f"• {b['watch']} — get an alert here when a name appears",
         f"• {b['list']} — view your active alerts",
         f"• {b['stop']} — pause all active alerts",
+        "• /status — see last check time and latest source post link",
     ])
 
 
@@ -496,6 +498,85 @@ def _stop_alerts_reply(db: Any, chat_id: str, locale: str = "en") -> str:
     if count == 0:
         return "You had no active alerts."
     return f"Stopped {count} active alert(s)."
+
+
+_UTC_PLUS_8 = timezone(timedelta(hours=8))
+
+
+def _format_status_timestamp(raw_iso: str | None) -> str:
+    if not raw_iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(raw_iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(_UTC_PLUS_8).strftime("%Y-%m-%d %H:%M (UTC+8)")
+    except ValueError:
+        return str(raw_iso)
+
+
+def _status_reply(db: Any, app_name: str = "Telescope", locale: str = "en") -> str:
+    stats = db.get_stats() or {}
+    last_scan = stats.get("last_scan") if isinstance(stats.get("last_scan"), dict) else None
+    checked_raw = (last_scan.get("finished_at") or last_scan.get("started_at")) if last_scan else None
+    last_status = str(last_scan.get("status") or "").lower() if last_scan else ""
+
+    posts_count = int(stats.get("posts_count", 0) or 0)
+    entries_count = int(stats.get("entries_count", 0) or 0)
+
+    source_url = ""
+    list_date = ""
+    posted_at = ""
+    latest_entries = db.list_entries(limit=1)
+    if latest_entries:
+        top = latest_entries[0]
+        source_url = str(top.get("source_url") or "").strip()
+        list_date = str(top.get("list_date") or "").strip()
+        posted_at = str(top.get("posted_at") or "").strip()
+    else:
+        recent_posts = db.list_recent_posts(limit=1)
+        if recent_posts:
+            top_post = recent_posts[0]
+            source_url = str(top_post.get("source_url") or "").strip()
+            posted_at = str(top_post.get("posted_at") or "").strip()
+            list_dates = top_post.get("list_dates") or []
+            if list_dates:
+                list_date = str(list_dates[-1]).strip()
+
+    if locale == "my":
+        checked_str = _format_status_timestamp(checked_raw) if checked_raw else "မစစ်ဆေးရသေးပါ"
+        lines = [
+            f"📊 {app_name} အခြေအနေ",
+            "",
+            f"🕒 နောက်ဆုံး စစ်ဆေးချိန်: {checked_str}",
+            f"📋 စာရင်းအရေအတွက်: {posts_count:,} ပို့စ် · အမည် {entries_count:,} ခု",
+        ]
+        if list_date:
+            lines.append(f"📅 နောက်ဆုံးစာရင်း ရက်စွဲ: {list_date}")
+        if posted_at:
+            lines.append(f"🗓 နောက်ဆုံးပို့စ် တင်ချိန်: {_format_status_timestamp(posted_at)}")
+        if source_url:
+            lines.append(f"🔗 နောက်ဆုံး မူရင်းပို့စ်: {source_url}")
+        if last_status == "failed":
+            lines.append("\n⚠️ နောက်ဆုံး စစ်ဆေးမှု မအောင်မြင်ပါ။ မကြာမီ ပြန်လည်စစ်ဆေးပါမယ်။")
+        return "\n".join(lines)
+
+    checked_str = _format_status_timestamp(checked_raw) if checked_raw else "Not checked yet"
+    lines = [
+        f"📊 {app_name} Status",
+        "",
+        f"🕒 Last checked: {checked_str}",
+        f"📋 Indexed: {posts_count:,} posts · {entries_count:,} names",
+    ]
+    if list_date:
+        lines.append(f"📅 Latest list date: {list_date}")
+    if posted_at:
+        lines.append(f"🗓 Latest post time: {_format_status_timestamp(posted_at)}")
+    if source_url:
+        lines.append(f"🔗 Latest source post: {source_url}")
+    if last_status == "failed":
+        lines.append("\n⚠️ The last check failed and will retry on the next run.")
+    return "\n".join(lines)
 
 
 async def _handle_link(
@@ -910,6 +991,11 @@ async def handle_bot_update_rich(
 
         if cmd == "/stop":
             return BotReply(chat_id, _stop_alerts_reply(db, chat_id, locale), menu)
+
+        if cmd == "/status":
+            if not _check_chat_limit(limiter, settings, chat_id, "bot_status_min", limit=10, window_seconds=60):
+                return BotReply(chat_id, _action_rate_limit_text(locale), menu)
+            return BotReply(chat_id, _status_reply(db, app_name, locale), menu)
 
         return BotReply(chat_id, _help_text(settings.source_label, app_name, locale), menu)
 

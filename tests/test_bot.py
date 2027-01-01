@@ -532,3 +532,71 @@ async def test_match_dm_username_tag_and_emojis(tmp_path: Path) -> None:
             "SELECT bot_username FROM subscriptions WHERE bot_chat_id = ?", ("8802",)
         ).fetchone()[0]
     assert linked_user == "linker_two"
+
+
+async def test_bot_status_command_en_my_empty_and_rate_limit(tmp_path: Path) -> None:
+    from app.security import SlidingWindowLimiter
+    from scripts.setup_bot_webhook import COMMANDS_BY_LOCALE
+
+    assert any(c["command"] == "status" for c in COMMANDS_BY_LOCALE["en"])
+    assert any(c["command"] == "status" for c in COMMANDS_BY_LOCALE["my"])
+
+    settings, db = _setup(tmp_path)
+    run_id = db.start_scan_run()
+    db.finish_scan_run(run_id, "completed", posts_checked=1, images_processed=1, entries_extracted=1, matches_found=0)
+
+    # English locale
+    r_en = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 9001}, "text": "/status"}})
+    assert r_en is not None
+    assert "Last checked:" in r_en.text
+    assert "(UTC+8)" in r_en.text
+    assert "05-01-2027" in r_en.text
+    assert "2026-12-25 16:00 (UTC+8)" in r_en.text
+    assert "https://example.com/posts/701" in r_en.text
+    assert "failed" not in r_en.text.lower()
+
+    # Localized (my) locale keeps English timestamp format and shows latest post link
+    my_settings = Settings(
+        data_dir=str(tmp_path),
+        app_name="Wait & Watch",
+        app_locale="my",
+        source_label="Published Lists",
+        bot_api_base_url="",
+        bot_token=None,
+    )
+    r_my = await handle_bot_update_rich(my_settings, db, {"message": {"chat": {"id": 9002}, "text": "/status"}})
+    assert r_my is not None
+    assert "Wait & Watch" in r_my.text
+    assert "နောက်ဆုံး စစ်ဆေးချိန်:" in r_my.text
+    assert "(UTC+8)" in r_my.text
+    assert "https://example.com/posts/701" in r_my.text
+
+    # Failed last scan appends warning
+    fail_id = db.start_scan_run()
+    db.finish_scan_run(fail_id, "failed", posts_checked=0, images_processed=0, entries_extracted=0, matches_found=0, error_message="boom")
+    r_fail = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 9001}, "text": "/status"}})
+    assert r_fail is not None and "last check failed" in r_fail.text.lower()
+
+    # Empty DB falls back gracefully
+    empty_db = Database(tmp_path / "empty.db")
+    r_empty = await handle_bot_update_rich(settings, empty_db, {"message": {"chat": {"id": 9003}, "text": "/status"}})
+    assert r_empty is not None and "Not checked yet" in r_empty.text
+    r_empty_my = await handle_bot_update_rich(my_settings, empty_db, {"message": {"chat": {"id": 9003}, "text": "/status"}})
+    assert r_empty_my is not None and "မစစ်ဆေးရသေးပါ" in r_empty_my.text
+
+    # Rate limit: 10/min allowed, 11th blocked
+    limiter = SlidingWindowLimiter(max_keys=100)
+    for _ in range(10):
+        ok_r = await handle_bot_update_rich(
+            settings, db, {"message": {"chat": {"id": 9004}, "text": "/status"}}, limiter=limiter
+        )
+        assert ok_r is not None and "Last checked:" in ok_r.text
+    blocked = await handle_bot_update_rich(
+        settings, db, {"message": {"chat": {"id": 9004}, "text": "/status"}}, limiter=limiter
+    )
+    assert blocked is not None and "reached the limit" in blocked.text.lower()
+
+    # /help lists /status
+    r_help = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 9005}, "text": "/help"}})
+    assert r_help is not None and "/status" in r_help.text
+
