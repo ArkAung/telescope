@@ -33,6 +33,7 @@ BTN_SEARCH = "🔍 Search a Name"
 BTN_WATCH = "🔔 Watch a Name"
 BTN_LIST = "📋 My Alerts"
 BTN_STOP = "🛑 Stop Alerts"
+BTN_STATUS = "📊 Latest Post"
 BTN_SKIP_ID = "✅ Skip (Name Only)"
 BTN_CANCEL = "✖️ Cancel"
 
@@ -42,6 +43,7 @@ _BUTTONS: dict[str, dict[str, str]] = {
         "watch": BTN_WATCH,
         "list": BTN_LIST,
         "stop": BTN_STOP,
+        "status": BTN_STATUS,
         "skip_id": BTN_SKIP_ID,
         "cancel": BTN_CANCEL,
     },
@@ -50,6 +52,7 @@ _BUTTONS: dict[str, dict[str, str]] = {
         "watch": "🔔 စောင့်ကြည့်ရန်",
         "list": "📋 ကျွန်ုပ်၏ စာရင်း",
         "stop": "🛑 ရပ်တန့်ရန်",
+        "status": "📊 နောက်ဆုံး ရရှိ ပို့စ်",
         "skip_id": "✅ မထည့်ပါ (အမည်တစ်ခုတည်း)",
         "cancel": "✖️ ပယ်ဖျက်ရန်",
     },
@@ -59,6 +62,7 @@ _ALL_BTN_SEARCH = {m["search"] for m in _BUTTONS.values()}
 _ALL_BTN_WATCH = {m["watch"] for m in _BUTTONS.values()}
 _ALL_BTN_LIST = {m["list"] for m in _BUTTONS.values()}
 _ALL_BTN_STOP = {m["stop"] for m in _BUTTONS.values()}
+_ALL_BTN_STATUS = {m["status"] for m in _BUTTONS.values()}
 _ALL_BTN_SKIP_ID = {m["skip_id"] for m in _BUTTONS.values()}
 _ALL_BTN_CANCEL = {m["cancel"] for m in _BUTTONS.values()}
 
@@ -91,6 +95,7 @@ def main_menu_markup(locale: str = "en") -> dict[str, Any]:
         "keyboard": [
             [{"text": b["search"]}, {"text": b["watch"]}],
             [{"text": b["list"]}, {"text": b["stop"]}],
+            [{"text": b["status"]}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -259,7 +264,7 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
             f"• {b['watch']} — စာရင်းအသစ်ထွက်လာရင် ချက်ချင်းအကြောင်းကြားပေးဖို့ မှတ်ထားရန်",
             f"• {b['list']} — လက်ရှိစောင့်ကြည့်နေတဲ့ အမည်များကို ကြည့်ရန်",
             f"• {b['stop']} — သတိပေးချက်များ အားလုံးကို ရပ်ထားရန်",
-            "• /status — နောက်ဆုံး စစ်ဆေးချိန်နှင့် မူရင်းပို့စ်လင့်ခ် ကြည့်ရန်",
+            f"• {b['status']} — နောက်ဆုံး စစ်ဆေးချိန်နှင့် မူရင်းပို့စ်လင့်ခ် ကြည့်ရန်",
         ])
     return "\n".join([
         f"Welcome to {app_name} ({source_label})!",
@@ -269,7 +274,7 @@ def _help_text(source_label: str, app_name: str = "Telescope", locale: str = "en
         f"• {b['watch']} — get an alert here when a name appears",
         f"• {b['list']} — view your active alerts",
         f"• {b['stop']} — pause all active alerts",
-        "• /status — see last check time and latest source post link",
+        f"• {b['status']} — see last check time and latest source post link",
     ])
 
 
@@ -915,6 +920,12 @@ async def handle_bot_update_rich(
     if text in _ALL_BTN_STOP:
         db.clear_bot_session(chat_id)
         return BotReply(chat_id, _stop_alerts_reply(db, chat_id, locale), menu)
+
+    if text in _ALL_BTN_STATUS:
+        db.clear_bot_session(chat_id)
+        if not _check_chat_limit(limiter, settings, chat_id, "bot_status_min", limit=10, window_seconds=60):
+            return BotReply(chat_id, _action_rate_limit_text(locale), menu)
+        return BotReply(chat_id, _status_reply(db, app_name, locale), menu)
 
     def _allow_search() -> bool:
         return (

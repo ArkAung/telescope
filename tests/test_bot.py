@@ -9,6 +9,7 @@ from app.bot import (
     BTN_LIST,
     BTN_SEARCH,
     BTN_SKIP_ID,
+    BTN_STATUS,
     BTN_STOP,
     BTN_WATCH,
     format_match_dm,
@@ -596,7 +597,18 @@ async def test_bot_status_command_en_my_empty_and_rate_limit(tmp_path: Path) -> 
     )
     assert blocked is not None and "reached the limit" in blocked.text.lower()
 
-    # /help lists /status
+    # Button taps work in both locales and appear on row 3 of the menu keyboard
+    assert r_en.reply_markup and r_en.reply_markup["keyboard"][2][0]["text"] == BTN_STATUS
+    r_btn_en = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 9006}, "text": BTN_STATUS}})
+    assert r_btn_en is not None and "Last checked:" in r_btn_en.text and "https://example.com/posts/701" in r_btn_en.text
+
+    assert r_my.reply_markup and r_my.reply_markup["keyboard"][2][0]["text"] == "📊 နောက်ဆုံး ရရှိ ပို့စ်"
+    r_btn_my = await handle_bot_update_rich(
+        my_settings, db, {"message": {"chat": {"id": 9007}, "text": "📊 နောက်ဆုံး ရရှိ ပို့စ်"}}
+    )
+    assert r_btn_my is not None and "နောက်ဆုံး စစ်ဆေးချိန်:" in r_btn_my.text
+
+    # /help lists the status button label
     r_help = await handle_bot_update_rich(settings, db, {"message": {"chat": {"id": 9005}, "text": "/help"}})
-    assert r_help is not None and "/status" in r_help.text
+    assert r_help is not None and BTN_STATUS in r_help.text
 
